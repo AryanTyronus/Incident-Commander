@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "incident-commander": {
+      "url": "https://your-incident-commander-instance.example.com/api/mcp",
+      "headers": {
+        "Authorization": "Bearer ${INCIDENT_COMMANDER_API_KEY}"
+      }
+    }
+  }
+}

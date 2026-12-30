@@ -1,0 +1,149 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile stored privately per user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "activeOrgId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "theme", "createdAt", "updatedAt"]
+    },
+    "Organization": {
+      "title": "Organization",
+      "description": "Tenant organization record isolating incidents, projects, and retention settings. Plan tier is server-managed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-z0-9\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plan": { "type": "string", "enum": ["FREE", "PRO", "TEAM", "ENTERPRISE"] },
+        "retentionDays": { "type": "number", "minimum": 7, "maximum": 3650 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "ownerId", "plan", "retentionDays", "createdAt", "updatedAt"]
+    },
+    "OrgMember": {
+      "title": "OrgMember",
+      "description": "Organization membership record storing RBAC role.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["OWNER", "ADMIN", "ENGINEER", "VIEWER"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "orgId", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Service project inside an organization.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "serviceName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "environment": { "type": "string", "enum": ["production", "staging", "development"] },
+        "repoUrl": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "name", "serviceName", "environment", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Incident": {
+      "title": "Incident",
+      "description": "Tenant-scoped incident summary record synchronized with the investigation engine.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 240 },
+        "severity": { "type": "string", "enum": ["SEV1", "SEV2", "SEV3", "SEV4"] },
+        "serviceName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "environment": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "status": { "type": "string", "enum": ["RECEIVED", "TRIAGING", "INVESTIGATING", "SYNTHESIZING", "AWAITING_APPROVAL", "RESOLVED", "CLOSED", "FAILED"] },
+        "source": { "type": "string", "enum": ["MANUAL", "PAGERDUTY", "SENTRY", "GITHUB", "DATADOG", "RAW"] },
+        "description": { "type": "string", "maxLength": 4000 },
+        "confidence": { "type": "number" },
+        "confidenceBand": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "VERY_HIGH", "PENDING"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orgId", "title", "severity", "serviceName", "environment", "status", "source", "createdBy", "createdAt", "updatedAt"]
+    },
+    "IntegrationConfig": {
+      "title": "IntegrationConfig",
+      "description": "Non-secret metadata for an organization integration (credentials stay server-side).",
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "enum": ["github", "gitlab", "sentry", "datadog", "slack", "pagerduty"] },
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["CONNECTED", "DISCONNECTED", "PENDING_CONFIG", "NOT_CONFIGURED", "VERIFICATION_REQUIRED", "ERROR"] },
+        "target": { "type": "string", "maxLength": 240 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["provider", "orgId", "status", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "UsageRecord": {
+      "title": "UsageRecord",
+      "description": "Server-written organization metered usage ledger (read-only for clients).",
+      "type": "object",
+      "properties": {
+        "orgId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "period": { "type": "string", "minLength": 7, "maxLength": 7 },
+        "investigationsRun": { "type": "number" },
+        "inferenceTokens": { "type": "number" },
+        "toolCalls": { "type": "number" },
+        "searchRequests": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orgId", "period", "investigationsRun", "inferenceTokens", "toolCalls", "searchRequests", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile isolated to the authenticated owner."
+    },
+    "/orgs/{orgId}": {
+      "schema": { "$ref": "#/entities/Organization" },
+      "description": "Tenant organization root document (plan is server-managed)."
+    },
+    "/orgs/{orgId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/OrgMember" },
+      "description": "RBAC membership mapping for an organization."
+    },
+    "/orgs/{orgId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Service projects scoped to an organization."
+    },
+    "/orgs/{orgId}/incidents/{incidentId}": {
+      "schema": { "$ref": "#/entities/Incident" },
+      "description": "Incidents scoped strictly to an organization."
+    },
+    "/orgs/{orgId}/integrations/{provider}": {
+      "schema": { "$ref": "#/entities/IntegrationConfig" },
+      "description": "Integration metadata (no secrets stored client-side)."
+    },
+    "/orgs/{orgId}/usage/{period}": {
+      "schema": { "$ref": "#/entities/UsageRecord" },
+      "description": "Server-written monthly usage ledger (read-only to clients)."
+    }
+  }
+}

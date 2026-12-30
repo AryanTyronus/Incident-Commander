@@ -1,0 +1,54 @@
+{
+  "name": "incident-commander",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build --config frontend/vite.config.ts",
+    "start": "node server.ts",
+    "lint": "tsc --noEmit -p frontend/tsconfig.app.json && tsc --noEmit -p tsconfig.server.json",
+    "test": "node --test server/__tests__/*.test.ts firestore.rules.test.ts && vitest run --config frontend/vite.config.ts",
+    "package:agensi": "python3 scripts/build-agensi-package.py"
+  },
+  "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.15",
+    "@types/pg": "^8.23.1",
+    "axe-core": "^4.14.1",
+    "eslint": "^10.17.0",
+    "express": "^5.1.0",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "framer-motion": "^15.0.3",
+    "ioredis": "^6.2.0",
+    "jsdom": "^31.3.0",
+    "lucide-react": "^1.96.0",
+    "pg": "^8.23.1",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "react-router-dom": "^7.18.2",
+    "recharts": "^3.11.3",
+    "tailwindcss": "^4.3.5",
+    "vitest": "^5.1.2",
+    "ws": "^8.18.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^6.0.4",
+    "tsx": "^4.19.4",
+    "typescript": "~6.0.2",
+    "vite": "^8.2.0"
+  }
+}

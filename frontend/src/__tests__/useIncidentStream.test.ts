@@ -1,11 +1,21 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const mockGetActiveToken = vi.fn<() => Promise<string | null>>();
+const mockGetActiveOrgId = vi.fn<() => string | null>();
+
+vi.mock('../api/client', () => ({
+  getActiveToken: () => mockGetActiveToken(),
+  getActiveOrgId: () => mockGetActiveOrgId(),
+}));
+
 import { useIncidentStream } from '../hooks/useIncidentStream';
 
 class MockWebSocket {
   static instances: MockWebSocket[] = [];
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
   url: string;
   closed = false;
@@ -19,110 +29,166 @@ class MockWebSocket {
   }
 }
 
+async function flushMicrotasks() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
 describe('useIncidentStream', () => {
   beforeEach(() => {
     MockWebSocket.instances = [];
+    mockGetActiveToken.mockResolvedValue('test-id-token');
+    mockGetActiveOrgId.mockReturnValue('org-1');
     (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.clearAllMocks();
   });
 
-  it('establishes connection on mount', () => {
+  it('establishes authenticated connection on mount', async () => {
     renderHook(() => useIncidentStream('inc-1'));
+    await flushMicrotasks();
     expect(MockWebSocket.instances.length).toBe(1);
     expect(MockWebSocket.instances[0].url).toContain('inc-1');
+    expect(MockWebSocket.instances[0].url).toContain('token=test-id-token');
+    expect(MockWebSocket.instances[0].url).toContain('org_id=org-1');
   });
 
-  it('connects to the backend stream path proxied by the dev server', () => {
-    // Must stay under /api - that is the prefix vite.config.ts upgrades to a
-    // WebSocket (see vite.config.test.ts).
+  it('connects to the backend stream path served under /api', async () => {
     renderHook(() => useIncidentStream('inc-1'));
+    await flushMicrotasks();
     const { pathname } = new URL(MockWebSocket.instances[0].url);
     expect(pathname).toBe('/api/incidents/inc-1/stream');
   });
 
-  it('sets connected to true on open', () => {
-    const { result } = renderHook(() => useIncidentStream('inc-1'));
-    expect(result.current.connected).toBe(false);
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
-    expect(result.current.connected).toBe(true);
+  it('does not open socket when auth token is unavailable', async () => {
+    mockGetActiveToken.mockResolvedValue(null);
+    renderHook(() => useIncidentStream('inc-1'));
+    await flushMicrotasks();
+    expect(MockWebSocket.instances.length).toBe(0);
   });
 
-  it('processes valid events', () => {
+  it('sets error when token retrieval rejects', async () => {
+    mockGetActiveToken.mockRejectedValue(new Error('auth failed'));
     const { result } = renderHook(() => useIncidentStream('inc-1'));
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
+    await flushMicrotasks();
+    expect(MockWebSocket.instances.length).toBe(0);
+    expect(result.current.error).toMatch(/authentication token/i);
+  });
+
+  it('sets connected to true on open and clears prior errors', async () => {
+    const { result } = renderHook(() => useIncidentStream('inc-1'));
+    await flushMicrotasks();
+    expect(result.current.connected).toBe(false);
+    act(() => {
+      MockWebSocket.instances[0].onerror?.();
+    });
+    expect(result.current.error).toBeTruthy();
+    act(() => {
+      MockWebSocket.instances[0].onopen?.();
+    });
+    expect(result.current.connected).toBe(true);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('processes valid events in sequence and ignores duplicates or out-of-order', async () => {
+    const { result } = renderHook(() => useIncidentStream('inc-1'));
+    await flushMicrotasks();
+    act(() => {
+      MockWebSocket.instances[0].onopen?.();
+    });
     act(() => {
       MockWebSocket.instances[0].onmessage?.({
-        data: JSON.stringify({ id: 'e1', incident_id: 'inc-1', event_type: 'INCIDENT_CREATED', timestamp: '2026-01-01T00:00:00Z', agent_name: null, payload: {}, sequence: 1 }),
+        data: JSON.stringify({ id: 'e1', sequence: 1, event_type: 'A', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }),
+      });
+      MockWebSocket.instances[0].onmessage?.({
+        data: JSON.stringify({ id: 'e1-dup', sequence: 1, event_type: 'A-dup', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }),
+      });
+      MockWebSocket.instances[0].onmessage?.({
+        data: JSON.stringify({ id: 'e2', sequence: 3, event_type: 'C', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }),
+      });
+      MockWebSocket.instances[0].onmessage?.({
+        data: JSON.stringify({ id: 'e-old', sequence: 2, event_type: 'B', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }),
       });
     });
-    expect(result.current.events.length).toBe(1);
-    expect(result.current.events[0].event_type).toBe('INCIDENT_CREATED');
+    expect(result.current.events.map((e) => e.sequence)).toEqual([1, 3]);
   });
 
-  it('processes multiple events in sequence', () => {
+  it('handles malformed payloads gracefully', async () => {
     const { result } = renderHook(() => useIncidentStream('inc-1'));
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
+    await flushMicrotasks();
     act(() => {
-      MockWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ id: 'e1', sequence: 1, event_type: 'A', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }) });
-    });
-    act(() => {
-      MockWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ id: 'e2', sequence: 2, event_type: 'B', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }) });
-    });
-    expect(result.current.events.length).toBe(2);
-  });
-
-  it('ignores duplicate sequence numbers', () => {
-    const { result } = renderHook(() => useIncidentStream('inc-1'));
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
-    act(() => {
-      MockWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ id: 'e1', sequence: 1, event_type: 'A', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }) });
-    });
-    act(() => {
-      MockWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ id: 'e1-dup', sequence: 1, event_type: 'A-dup', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }) });
-    });
-    expect(result.current.events.length).toBe(1);
-  });
-
-  it('ignores out-of-order sequences', () => {
-    const { result } = renderHook(() => useIncidentStream('inc-1'));
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
-    act(() => {
-      MockWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ id: 'e2', sequence: 2, event_type: 'B', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }) });
-    });
-    act(() => {
-      MockWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ id: 'e1', sequence: 1, event_type: 'A', incident_id: 'inc-1', timestamp: '', agent_name: null, payload: {} }) });
-    });
-    expect(result.current.events.length).toBe(1);
-    expect(result.current.events[0].sequence).toBe(2);
-  });
-
-  it('handles malformed events gracefully', () => {
-    const { result } = renderHook(() => useIncidentStream('inc-1'));
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
-    act(() => {
+      MockWebSocket.instances[0].onopen?.();
       MockWebSocket.instances[0].onmessage?.({ data: 'not json' });
     });
     expect(result.current.events.length).toBe(0);
   });
 
-  it('sets connected false on close', () => {
+  it('reconnects with exponential backoff on transient close', async () => {
     vi.useFakeTimers();
     const { result } = renderHook(() => useIncidentStream('inc-1'));
-    act(() => { MockWebSocket.instances[0].onopen?.(); });
-    expect(result.current.connected).toBe(true);
-    act(() => { MockWebSocket.instances[0].onclose?.(); });
+    await flushMicrotasks();
+    act(() => {
+      MockWebSocket.instances[0].onopen?.();
+      MockWebSocket.instances[0].onclose?.({ code: 1006 });
+    });
     expect(result.current.connected).toBe(false);
-    vi.useRealTimers();
+    expect(result.current.retries).toBe(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(999);
+    });
+    expect(MockWebSocket.instances.length).toBe(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(MockWebSocket.instances.length).toBe(2);
+
+    // Second close waits 2000ms
+    act(() => {
+      MockWebSocket.instances[1].onclose?.({ code: 1006 });
+    });
+    expect(result.current.retries).toBe(2);
+    await act(async () => {
+      vi.advanceTimersByTime(1999);
+    });
+    expect(MockWebSocket.instances.length).toBe(2);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushMicrotasks();
+    expect(MockWebSocket.instances.length).toBe(3);
   });
 
-  it('cleans up on unmount', () => {
+  it('stops reconnecting on fatal authorization close codes (4401, 4403, 1008)', async () => {
     vi.useFakeTimers();
+    for (const code of [1008, 4401, 4403]) {
+      MockWebSocket.instances = [];
+      const { result, unmount } = renderHook(() => useIncidentStream('inc-1'));
+      await flushMicrotasks();
+      act(() => {
+        MockWebSocket.instances[0].onclose?.({ code });
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      await flushMicrotasks();
+      expect(MockWebSocket.instances.length).toBe(1);
+      expect(result.current.error).toMatch(/authorization failure/i);
+      unmount();
+    }
+  });
+
+  it('cleans up socket on unmount', async () => {
     const { unmount } = renderHook(() => useIncidentStream('inc-1'));
+    await flushMicrotasks();
     unmount();
     expect(MockWebSocket.instances[0].closed).toBe(true);
-    vi.useRealTimers();
   });
 });

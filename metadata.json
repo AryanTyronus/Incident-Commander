@@ -1,0 +1,5 @@
+{
+  "name": "Incident Commander",
+  "description": "Autonomous forensic investigation and safe remediation planning for distributed-system incidents.",
+  "requestFramePermissions": []
+}

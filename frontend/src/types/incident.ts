@@ -1,5 +1,8 @@
 export interface Incident {
   id: string;
+  org_id?: string;
+  project_id?: string | null;
+  created_by?: string;
   source: string;
   title: string;
   severity: string;
@@ -10,6 +13,7 @@ export interface Incident {
   stack_traces: string[];
   created_at: string;
   updated_at: string;
+  resolved_at?: string | null;
   raw_payload: Record<string, unknown>;
 }
 

@@ -1,0 +1,292 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function orgPath(orgId) {
+      return /databases/$(database)/documents/orgs/$(orgId);
+    }
+
+    function memberPath(orgId) {
+      return /databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid);
+    }
+
+    function isOrgMember(orgId) {
+      return isSignedIn() && exists(memberPath(orgId));
+    }
+
+    function orgRole(orgId) {
+      return get(memberPath(orgId)).data.role;
+    }
+
+    function isOrgOwner(orgId) {
+      return isOrgMember(orgId) && orgRole(orgId) == 'OWNER';
+    }
+
+    function isOrgAdmin(orgId) {
+      return isOrgMember(orgId) && (orgRole(orgId) == 'OWNER' || orgRole(orgId) == 'ADMIN');
+    }
+
+    function isOrgEngineerOrAbove(orgId) {
+      return isOrgMember(orgId) && (
+        orgRole(orgId) == 'OWNER' ||
+        orgRole(orgId) == 'ADMIN' ||
+        orgRole(orgId) == 'ENGINEER'
+      );
+    }
+
+    // Connection probe used on startup (always denied to confirm live rule evaluation)
+    match /test/connection {
+      allow get: if false;
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'activeOrgId', 'theme', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('activeOrgId' in data) || (data.activeOrgId is string && data.activeOrgId.size() <= 128))
+        && data.theme in ['dark', 'light']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrg(data, orgId) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'ownerId', 'plan', 'retentionDays', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'plan', 'retentionDays', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == orgId && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 80 && data.slug.matches('^[a-z0-9\\-]+$')
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.plan in ['FREE', 'PRO', 'TEAM', 'ENTERPRISE']
+        && data.retentionDays is number && data.retentionDays >= 7 && data.retentionDays <= 3650
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, orgId, memberId) {
+      return data.keys().hasAll(['userId', 'orgId', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'orgId', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId == memberId && isValidId(data.userId)
+        && data.orgId is string && data.orgId == orgId && isValidId(data.orgId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['OWNER', 'ADMIN', 'ENGINEER', 'VIEWER']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data, orgId, projectId) {
+      return data.keys().hasAll(['id', 'orgId', 'name', 'serviceName', 'environment', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'orgId', 'name', 'serviceName', 'environment', 'repoUrl', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == projectId && isValidId(data.id)
+        && data.orgId is string && data.orgId == orgId && isValidId(data.orgId)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.serviceName is string && data.serviceName.size() >= 2 && data.serviceName.size() <= 120
+        && data.environment in ['production', 'staging', 'development']
+        && (!('repoUrl' in data) || (data.repoUrl is string && data.repoUrl.size() <= 500))
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIncident(data, orgId, incidentId) {
+      return data.keys().hasAll(['id', 'orgId', 'title', 'severity', 'serviceName', 'environment', 'status', 'source', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'orgId', 'projectId', 'title', 'severity', 'serviceName', 'environment', 'status', 'source', 'description', 'confidence', 'confidenceBand', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == incidentId && isValidId(data.id)
+        && data.orgId is string && data.orgId == orgId && isValidId(data.orgId)
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128))
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 240
+        && data.severity in ['SEV1', 'SEV2', 'SEV3', 'SEV4']
+        && data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 120
+        && data.environment is string && data.environment.size() >= 1 && data.environment.size() <= 60
+        && data.status in ['RECEIVED', 'TRIAGING', 'INVESTIGATING', 'SYNTHESIZING', 'AWAITING_APPROVAL', 'RESOLVED', 'CLOSED', 'FAILED']
+        && data.source in ['MANUAL', 'PAGERDUTY', 'SENTRY', 'GITHUB', 'DATADOG', 'RAW']
+        && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
+        && (!('confidence' in data) || (data.confidence is number && data.confidence >= 0 && data.confidence <= 1))
+        && (!('confidenceBand' in data) || (data.confidenceBand in ['LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH', 'PENDING']))
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIntegration(data, orgId, provider) {
+      return data.keys().hasAll(['provider', 'orgId', 'status', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['provider', 'orgId', 'status', 'target', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.provider is string && data.provider == provider
+        && data.provider in ['github', 'gitlab', 'sentry', 'datadog', 'slack', 'pagerduty']
+        && data.orgId is string && data.orgId == orgId && isValidId(data.orgId)
+        && data.status in ['CONNECTED', 'DISCONNECTED', 'PENDING_CONFIG', 'NOT_CONFIGURED', 'VERIFICATION_REQUIRED', 'ERROR']
+        && (!('target' in data) || (data.target is string && data.target.size() <= 240))
+        && data.updatedBy is string && data.updatedBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users (PII strictly owner-only; no hardcoded platform admin email)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeOrgId', 'theme', 'updatedAt']);
+    }
+
+    // Organizations (Tenant Root)
+    // Clients can never self-upgrade `plan`; billing plan updates happen strictly server-side.
+    match /orgs/{orgId} {
+      allow get: if isSignedIn() && isValidId(orgId) && isOrgMember(orgId);
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(orgId)
+        && isValidOrg(incoming(), orgId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().plan == 'FREE'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(memberPath(orgId));
+      allow update: if isVerified() && isValidId(orgId) && isOrgAdmin(orgId)
+        && isValidOrg(incoming(), orgId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().plan == existing().plan
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'slug', 'retentionDays', 'updatedAt']);
+
+      // Organization Members (RBAC source of truth)
+      // - Initial OWNER creation requires atomic org creation batch with ownerId == request.auth.uid.
+      // - ADMINs cannot promote anyone to OWNER or modify/delete an existing OWNER.
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(memberId)
+          && (isOrgMember(orgId) || request.auth.uid == memberId);
+        allow list: if isSignedIn() && resource.data.orgId == orgId && isOrgMember(orgId);
+        allow create: if isVerified() && isValidId(orgId) && isValidId(memberId)
+          && isValidMember(incoming(), orgId, memberId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (memberId == request.auth.uid
+              && incoming().role == 'OWNER'
+              && !exists(memberPath(orgId))
+              && !exists(orgPath(orgId))
+              && getAfter(orgPath(orgId)).data.ownerId == request.auth.uid)
+            || (isOrgAdmin(orgId) && incoming().role != 'OWNER')
+          );
+        allow update: if isVerified() && isValidId(orgId) && isValidId(memberId)
+          && isOrgAdmin(orgId)
+          && isValidMember(incoming(), orgId, memberId)
+          && incoming().userId == existing().userId
+          && incoming().orgId == existing().orgId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt'])
+          && existing().role != 'OWNER'
+          && incoming().role != 'OWNER';
+        allow delete: if isVerified() && isValidId(orgId) && isValidId(memberId)
+          && (isOrgOwner(orgId) || (isOrgAdmin(orgId) && existing().role != 'OWNER'))
+          && memberId != get(orgPath(orgId)).data.ownerId;
+      }
+
+      // Projects
+      match /projects/{projectId} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(projectId) && isOrgMember(orgId);
+        allow list: if isSignedIn() && resource.data.orgId == orgId && isOrgMember(orgId);
+        allow create: if isVerified() && isValidId(orgId) && isValidId(projectId)
+          && isOrgEngineerOrAbove(orgId)
+          && isValidProject(incoming(), orgId, projectId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(orgId) && isValidId(projectId)
+          && isOrgAdmin(orgId)
+          && isValidProject(incoming(), orgId, projectId)
+          && incoming().id == existing().id
+          && incoming().orgId == existing().orgId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'serviceName', 'environment', 'repoUrl', 'updatedAt']);
+      }
+
+      // Incidents (read-only archive after RESOLVED or CLOSED; reopening goes through backend)
+      match /incidents/{incidentId} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(incidentId) && isOrgMember(orgId);
+        allow list: if isSignedIn() && resource.data.orgId == orgId && isOrgMember(orgId);
+        allow create: if isVerified() && isValidId(orgId) && isValidId(incidentId)
+          && isOrgEngineerOrAbove(orgId)
+          && isValidIncident(incoming(), orgId, incidentId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(orgId) && isValidId(incidentId)
+          && isOrgEngineerOrAbove(orgId)
+          && isValidIncident(incoming(), orgId, incidentId)
+          && incoming().id == existing().id
+          && incoming().orgId == existing().orgId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && !(existing().status in ['RESOLVED', 'CLOSED'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'confidence', 'confidenceBand', 'updatedAt']);
+      }
+
+      // Integration metadata (no secrets stored client-side)
+      match /integrations/{provider} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(provider) && isOrgMember(orgId);
+        allow list: if isSignedIn() && resource.data.orgId == orgId && isOrgMember(orgId);
+        allow create: if isVerified() && isValidId(orgId) && isValidId(provider)
+          && isOrgAdmin(orgId)
+          && isValidIntegration(incoming(), orgId, provider)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(orgId) && isValidId(provider)
+          && isOrgAdmin(orgId)
+          && isValidIntegration(incoming(), orgId, provider)
+          && incoming().provider == existing().provider
+          && incoming().orgId == existing().orgId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'target', 'updatedBy', 'updatedAt']);
+      }
+
+      // Monthly Usage Ledger (strictly server-written; clients have read-only access)
+      match /usage/{period} {
+        allow get: if isSignedIn() && isValidId(orgId) && isValidId(period) && isOrgMember(orgId);
+        allow list: if isSignedIn() && resource.data.orgId == orgId && isOrgMember(orgId);
+        allow create, update, delete: if false;
+      }
+    }
+  }
+}

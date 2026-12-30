@@ -1,48 +1,37 @@
 import { describe, it, expect } from 'vitest';
-import type { ProxyOptions, UserConfig } from 'vite';
 import viteConfig from './vite.config.ts';
 
 /**
- * The dev server proxies the browser's calls to FastAPI. The incident event
- * stream is a WebSocket, and Vite only forwards upgrade requests for a proxy
- * entry that opts in with `ws: true` - without it the Investigate flow's live
- * progress silently never arrives.
+ * Incident Commander runs as a single Node.js + Express server (`server.ts`)
+ * on port 3000 that mounts Vite middlewares in development and serves `/api/*`,
+ * `/health`, `/ready`, and authenticated WebSocket upgrades on the same origin.
  */
-const WS_PATH = '/api/incidents/00000000-0000-0000-0000-000000000000/stream';
-const BACKEND = 'http://localhost:8000';
-
-const config = viteConfig as UserConfig;
-const proxy = (config.server?.proxy ?? {}) as Record<string, string | ProxyOptions>;
-
-function entryFor(path: string): [string, ProxyOptions] {
-  const prefix = Object.keys(proxy)
-    .filter((key) => path.startsWith(key))
-    .sort((a, b) => b.length - a.length)[0];
-  expect(prefix, `no proxy entry matches ${path}`).toBeDefined();
-  const options = proxy[prefix];
-  expect(typeof options, `proxy entry ${prefix} must be an options object`).toBe('object');
-  return [prefix, options as ProxyOptions];
-}
-
-describe('vite dev server proxy', () => {
-  it('routes the API prefix to the backend', () => {
-    const [, options] = entryFor('/api/incidents');
-    expect(options.target).toBe(BACKEND);
+describe('vite config for integrated Express runtime', () => {
+  it('binds the dev server to port 3000 on all interfaces', () => {
+    expect(viteConfig.server?.port).toBe(3000);
+    expect(viteConfig.server?.host).toBe('0.0.0.0');
   });
 
-  it('forwards WebSocket upgrades on the prefix that serves the event stream', () => {
-    const [prefix, options] = entryFor(WS_PATH);
-    expect(prefix).toBe('/api');
-    expect(options.ws).toBe(true);
+  it('disables Vite HMR websocket to avoid colliding with the incident event stream', () => {
+    expect(viteConfig.server?.hmr).toBe(false);
+    expect(viteConfig.server?.ws).toBe(false);
   });
 
-  it('has no unused /ws entry', () => {
-    // Nothing in the app connects to /ws; the stream lives under /api.
-    expect(Object.keys(proxy)).not.toContain('/ws');
+  it('outputs production builds to the repository root dist directory', () => {
+    expect(viteConfig.build?.outDir?.replace(/\\/g, '/')).toMatch(/\/dist$/);
+    expect(viteConfig.build?.emptyOutDir).toBe(true);
   });
 
-  it('still proxies the health probes', () => {
-    expect(entryFor('/health')[1].target).toBe(BACKEND);
-    expect(entryFor('/ready')[1].target).toBe(BACKEND);
+  it('splits heavy vendor bundles via manualChunks', () => {
+    const output = viteConfig.build?.rollupOptions?.output;
+    const manualChunks = Array.isArray(output) ? output[0]?.manualChunks : output?.manualChunks;
+    expect(typeof manualChunks).toBe('function');
+    if (typeof manualChunks === 'function') {
+      const dummy = { getModuleIds: () => [], getModuleInfo: () => null };
+      expect(manualChunks('/node_modules/recharts/es6/index.js', dummy)).toBe('charts-vendor');
+      expect(manualChunks('/node_modules/framer-motion/dist/index.mjs', dummy)).toBe('motion-vendor');
+      expect(manualChunks('/node_modules/firebase/auth/index.js', dummy)).toBe('firebase-vendor');
+      expect(manualChunks('/node_modules/react-dom/index.js', dummy)).toBe('react-vendor');
+    }
   });
 });

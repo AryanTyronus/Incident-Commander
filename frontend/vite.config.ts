@@ -1,30 +1,45 @@
-import { defineConfig } from 'vitest/config'
-import react from '@vitejs/plugin-react'
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vitest/config';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
-  plugins: [react()],
-  server: {
-    port: 5173,
-    proxy: {
-      // The incident event stream is a WebSocket under this same prefix
-      // (/api/incidents/{id}/stream), so the proxy must forward upgrades too.
-      '/api': {
-        target: 'http://localhost:8000',
-        changeOrigin: true,
-        ws: true,
-      },
-      '/health': {
-        target: 'http://localhost:8000',
-      },
-      '/ready': {
-        target: 'http://localhost:8000',
+  root: __dirname,
+  plugins: [react(), tailwindcss()],
+  build: {
+    outDir: path.resolve(__dirname, '../dist'),
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('recharts') || id.includes('d3-')) return 'charts-vendor';
+          if (id.includes('framer-motion')) return 'motion-vendor';
+          if (id.includes('firebase')) return 'firebase-vendor';
+          if (id.includes('lucide-react')) return 'icons-vendor';
+          if (id.includes('react-router') || id.includes('/react/') || id.includes('/react-dom/')) {
+            return 'react-vendor';
+          }
+          return undefined;
+        },
       },
     },
   },
+  server: {
+    host: '0.0.0.0',
+    port: 3000,
+    allowedHosts: true,
+    hmr: false,
+    ws: false,
+  },
   test: {
-    globals: true,
     environment: 'jsdom',
-    setupFiles: './src/test/setup.ts',
+    globals: true,
+    setupFiles: path.resolve(__dirname, './src/test/setup.ts'),
+    include: ['**/*.test.{ts,tsx}'],
     css: false,
   },
-})
+});
