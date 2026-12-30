@@ -3,6 +3,14 @@ import type { IncidentEventRecord } from '../types.ts';
 
 type EventCallback = (event: IncidentEventRecord) => void;
 
+export interface WsTicketPayload {
+  uid: string;
+  email: string;
+  orgId: string;
+  incidentId: string;
+  expiresAt: string;
+}
+
 const RATE_LIMIT_LUA = `
 local current = redis.call("INCR", KEYS[1])
 if current == 1 then
@@ -14,6 +22,28 @@ end
 return 1
 `;
 
+const RELEASE_LOCK_LUA = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`;
+
+const RENEW_LOCK_LUA = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`;
+
+const GETDEL_TICKET_LUA = `
+local val = redis.call("GET", KEYS[1])
+if val then
+  redis.call("DEL", KEYS[1])
+end
+return val
+`;
+
 export interface RedisCoordinator {
   readonly enabled: boolean;
   ping(): Promise<{ ok: boolean; latencyMs?: number; error?: string }>;
@@ -21,7 +51,10 @@ export interface RedisCoordinator {
   claimWebhookReplay(replayKey: string, ttlMs: number): Promise<boolean>;
   claimApprovalReplay(jti: string, ttlMs: number): Promise<boolean>;
   acquireJobLock(jobKey: string, ownerId: string, ttlMs: number): Promise<boolean>;
-  releaseJobLock(jobKey: string, ownerId: string): Promise<void>;
+  renewJobLock(jobKey: string, ownerId: string, ttlMs: number): Promise<boolean>;
+  releaseJobLock(jobKey: string, ownerId: string): Promise<boolean>;
+  storeWsTicket(ticketHash: string, payload: WsTicketPayload, ttlMs: number): Promise<void>;
+  consumeWsTicket(ticketHash: string): Promise<WsTicketPayload | null>;
   publishIncidentEvent(event: IncidentEventRecord): Promise<void>;
   subscribeIncidentEvents(incidentId: string, cb: EventCallback): Promise<() => Promise<void>>;
   close(): Promise<void>;
@@ -34,24 +67,35 @@ class RealRedisCoordinator implements RedisCoordinator {
   private readonly listeners = new Map<string, Set<EventCallback>>();
 
   constructor(url: string) {
-    this.cmd = new Redis(url, {
+    const commonOpts = {
       maxRetriesPerRequest: 2,
       enableReadyCheck: true,
+      enableOfflineQueue: false,
       lazyConnect: true,
-      retryStrategy: (times) => Math.min(times * 200, 3000),
-    });
-    this.sub = new Redis(url, {
-      maxRetriesPerRequest: 2,
-      enableReadyCheck: true,
-      lazyConnect: true,
-      retryStrategy: (times) => Math.min(times * 200, 3000),
-    });
+      connectTimeout: 5_000,
+      retryStrategy: (times: number) => Math.min(times * 250, 3_000),
+      reconnectOnError: (err: Error) => {
+        const msg = err.message || '';
+        return msg.includes('READONLY') || msg.includes('ECONNRESET');
+      },
+    };
+    this.cmd = new Redis(url, commonOpts);
+    this.sub = new Redis(url, commonOpts);
 
     this.cmd.on('error', (err) => {
       console.error('[redis:cmd] error:', err.message);
     });
     this.sub.on('error', (err) => {
       console.error('[redis:sub] error:', err.message);
+    });
+
+    this.sub.on('ready', () => {
+      // Re-subscribe active channels automatically after reconnect.
+      for (const channel of this.listeners.keys()) {
+        void this.sub.subscribe(channel).catch((err) => {
+          console.error('[redis:sub] resubscribe error:', err instanceof Error ? err.message : String(err));
+        });
+      }
     });
 
     this.sub.on('message', (channel: string, message: string) => {
@@ -75,6 +119,9 @@ class RealRedisCoordinator implements RedisCoordinator {
   private async ensureConnected(): Promise<void> {
     if (this.cmd.status === 'wait') await this.cmd.connect();
     if (this.sub.status === 'wait') await this.sub.connect();
+    if (this.cmd.status !== 'ready') {
+      throw new Error(`Redis command client unavailable (status: ${this.cmd.status})`);
+    }
   }
 
   async ping(): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
@@ -109,19 +156,46 @@ class RealRedisCoordinator implements RedisCoordinator {
 
   async acquireJobLock(jobKey: string, ownerId: string, ttlMs: number): Promise<boolean> {
     await this.ensureConnected();
-    const res = await this.cmd.set(`ic:lock:${jobKey}`, ownerId, 'PX', ttlMs, 'NX');
+    const safeTtl = Math.max(1000, Math.round(ttlMs));
+    const res = await this.cmd.set(`ic:lock:${jobKey}`, ownerId, 'PX', safeTtl, 'NX');
     return res === 'OK';
   }
 
-  async releaseJobLock(jobKey: string, ownerId: string): Promise<void> {
+  async renewJobLock(jobKey: string, ownerId: string, ttlMs: number): Promise<boolean> {
     await this.ensureConnected();
-    const lua = `
-      if redis.call("GET", KEYS[1]) == ARGV[1] then
-        return redis.call("DEL", KEYS[1])
-      end
-      return 0
-    `;
-    await this.cmd.eval(lua, 1, `ic:lock:${jobKey}`, ownerId);
+    const safeTtl = Math.max(1000, Math.round(ttlMs));
+    const res = await this.cmd.eval(RENEW_LOCK_LUA, 1, `ic:lock:${jobKey}`, ownerId, String(safeTtl));
+    return Number(res) === 1;
+  }
+
+  async releaseJobLock(jobKey: string, ownerId: string): Promise<boolean> {
+    try {
+      await this.ensureConnected();
+      const res = await this.cmd.eval(RELEASE_LOCK_LUA, 1, `ic:lock:${jobKey}`, ownerId);
+      return Number(res) === 1;
+    } catch (err) {
+      console.error('[redis] releaseJobLock failed:', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  async storeWsTicket(ticketHash: string, payload: WsTicketPayload, ttlMs: number): Promise<void> {
+    await this.ensureConnected();
+    const safeTtl = Math.max(1000, Math.round(ttlMs));
+    await this.cmd.set(`ic:wst:${ticketHash}`, JSON.stringify(payload), 'PX', safeTtl);
+  }
+
+  async consumeWsTicket(ticketHash: string): Promise<WsTicketPayload | null> {
+    await this.ensureConnected();
+    const raw = await this.cmd.eval(GETDEL_TICKET_LUA, 1, `ic:wst:${ticketHash}`);
+    if (typeof raw !== 'string' || !raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as WsTicketPayload;
+      if (!parsed.expiresAt || Date.now() > Date.parse(parsed.expiresAt)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
   }
 
   async publishIncidentEvent(event: IncidentEventRecord): Promise<void> {
@@ -131,12 +205,20 @@ class RealRedisCoordinator implements RedisCoordinator {
 
   async subscribeIncidentEvents(incidentId: string, cb: EventCallback): Promise<() => Promise<void>> {
     await this.ensureConnected();
+    if (this.sub.status !== 'ready') {
+      throw new Error(`Redis subscriber client unavailable (status: ${this.sub.status})`);
+    }
     const channel = `ic:events:${incidentId}`;
     let set = this.listeners.get(channel);
     if (!set) {
       set = new Set();
       this.listeners.set(channel, set);
-      await this.sub.subscribe(channel);
+      try {
+        await this.sub.subscribe(channel);
+      } catch (err) {
+        this.listeners.delete(channel);
+        throw err;
+      }
     }
     set.add(cb);
     return async () => {
@@ -160,6 +242,7 @@ export class LocalCoordinator implements RedisCoordinator {
   private readonly rateBuckets = new Map<string, { count: number; resetAt: number }>();
   private readonly replayKeys = new Map<string, number>();
   private readonly locks = new Map<string, { owner: string; expiresAt: number }>();
+  private readonly wsTickets = new Map<string, { payload: WsTicketPayload; expiresAt: number }>();
   private readonly listeners = new Map<string, Set<EventCallback>>();
   private readonly MAX_BUCKETS = 10_000;
 
@@ -214,11 +297,38 @@ export class LocalCoordinator implements RedisCoordinator {
     return true;
   }
 
-  async releaseJobLock(jobKey: string, ownerId: string): Promise<void> {
+  async renewJobLock(jobKey: string, ownerId: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    const cur = this.locks.get(jobKey);
+    if (!cur || cur.expiresAt <= now || cur.owner !== ownerId) return false;
+    cur.expiresAt = now + ttlMs;
+    return true;
+  }
+
+  async releaseJobLock(jobKey: string, ownerId: string): Promise<boolean> {
     const cur = this.locks.get(jobKey);
     if (cur && cur.owner === ownerId) {
       this.locks.delete(jobKey);
+      return true;
     }
+    return false;
+  }
+
+  async storeWsTicket(ticketHash: string, payload: WsTicketPayload, ttlMs: number): Promise<void> {
+    const now = Date.now();
+    for (const [k, v] of this.wsTickets) {
+      if (v.expiresAt <= now) this.wsTickets.delete(k);
+    }
+    this.wsTickets.set(ticketHash, { payload, expiresAt: now + Math.max(1000, ttlMs) });
+  }
+
+  async consumeWsTicket(ticketHash: string): Promise<WsTicketPayload | null> {
+    const entry = this.wsTickets.get(ticketHash);
+    if (!entry) return null;
+    this.wsTickets.delete(ticketHash);
+    if (Date.now() > entry.expiresAt) return null;
+    if (!entry.payload.expiresAt || Date.now() > Date.parse(entry.payload.expiresAt)) return null;
+    return entry.payload;
   }
 
   async publishIncidentEvent(event: IncidentEventRecord): Promise<void> {
@@ -252,6 +362,7 @@ export class LocalCoordinator implements RedisCoordinator {
     this.rateBuckets.clear();
     this.replayKeys.clear();
     this.locks.clear();
+    this.wsTickets.clear();
     this.listeners.clear();
   }
 }
@@ -262,4 +373,14 @@ export function createRedisCoordinator(redisUrl?: string): RedisCoordinator {
     return new RealRedisCoordinator(url);
   }
   return new LocalCoordinator();
+}
+
+let activeCoordinator: RedisCoordinator = new LocalCoordinator();
+
+export function setCoordinator(coordinator: RedisCoordinator): void {
+  activeCoordinator = coordinator;
+}
+
+export function getCoordinator(): RedisCoordinator {
+  return activeCoordinator;
 }

@@ -95,13 +95,51 @@ export function normalizeSentry(payload: Record<string, unknown>, rawBody?: stri
   };
 
   const stackTraces: string[] = [];
+  const seenTraces = new Set<string>();
+  const addTrace = (trace: string) => {
+    const trimmed = trace.trim().slice(0, 10_000);
+    if (!trimmed || seenTraces.has(trimmed) || stackTraces.length >= 20) return;
+    seenTraces.add(trimmed);
+    stackTraces.push(trimmed);
+  };
+  const formatFrames = (frames: unknown[]): string =>
+    frames
+      .slice(0, 100)
+      .map((f) => {
+        const frame = asRecord(f);
+        const fn = clip(frame.function, 120, 'unknown');
+        const file = clip(frame.filename ?? frame.abs_path ?? frame.module, 200, 'unknown');
+        const lineno =
+          typeof frame.lineno === 'number' && Number.isFinite(frame.lineno) ? `:${frame.lineno}` : '';
+        const colno =
+          lineno && typeof frame.colno === 'number' && Number.isFinite(frame.colno) ? `:${frame.colno}` : '';
+        return `  at ${fn} (${file}${lineno}${colno})`;
+      })
+      .join('\n');
+
   const rawTrace = asRecord(payload.stacktrace);
   if (Array.isArray(rawTrace.frames) && rawTrace.frames.length > 0) {
-    const lines = rawTrace.frames.slice(0, 100).map((f) => {
-      const frame = asRecord(f);
-      return `  at ${clip(frame.function, 120, 'unknown')} (${clip(frame.filename ?? frame.abs_path, 200)})`;
-    });
-    stackTraces.push(lines.join('\n'));
+    addTrace(formatFrames(rawTrace.frames));
+  }
+
+  const rawException = asRecord(payload.exception);
+  if (Array.isArray(rawException.values)) {
+    for (const val of rawException.values.slice(0, 20)) {
+      const exc = asRecord(val);
+      const excTrace = asRecord(exc.stacktrace);
+      if (!Array.isArray(excTrace.frames) || excTrace.frames.length === 0) continue;
+      const excType = clip(exc.type, 120);
+      const excValue = clip(exc.value, 500);
+      const header =
+        excType && excValue
+          ? `${excType}: ${excValue}\n`
+          : excType
+            ? `${excType}\n`
+            : excValue
+              ? `${excValue}\n`
+              : '';
+      addTrace(`${header}${formatFrames(excTrace.frames)}`);
+    }
   }
 
   return {

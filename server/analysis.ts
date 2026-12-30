@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   hashContent,
+  isValidGitCommitHash,
   redactSensitiveText,
   safeFetch,
   validateRemediationCommands,
@@ -123,10 +124,22 @@ export function detectContradictions(
   const findings = deduplicateFindings(rawFindings);
   const contradictions: ContradictionRecord[] = [];
 
-  // Temporal contradictions (>1 hour apart across different source types), skipping invalid timestamps.
+  // Temporal contradictions (>1 hour apart across operational telemetry source types).
+  // Reference documents (RUNBOOK, POSTMORTEM) are excluded because their creation/ingestion
+  // timestamps naturally differ from live incident telemetry.
+  const NON_TEMPORAL_SOURCES = new Set(['RUNBOOK', 'POSTMORTEM']);
   const timestamped = evidence
+    .filter((e) => !NON_TEMPORAL_SOURCES.has(e.source_type))
     .map((e) => ({ item: e, ms: parseValidTimestamp(e.timestamp) }))
     .filter((entry): entry is { item: EvidenceRecord; ms: number } => entry.ms !== null);
+
+  const seenContradictions = new Set<string>();
+  const pushUnique = (record: ContradictionRecord) => {
+    const key = `${record.evidence_a_id}:${record.evidence_b_id}:${record.description}`;
+    if (seenContradictions.has(key)) return;
+    seenContradictions.add(key);
+    contradictions.push(record);
+  };
 
   for (let i = 0; i < timestamped.length; i += 1) {
     for (let j = i + 1; j < timestamped.length; j += 1) {
@@ -135,7 +148,7 @@ export function detectContradictions(
       if (a.item.source_type === b.item.source_type) continue;
       const diffSec = Math.abs(a.ms - b.ms) / 1000;
       if (diffSec > 3600) {
-        contradictions.push({
+        pushUnique({
           evidence_a_id: a.item.id,
           evidence_b_id: b.item.id,
           description: `Evidence timestamps differ significantly: ${a.item.source_type} vs ${b.item.source_type} (${Math.round(diffSec)}s apart)`,
@@ -154,7 +167,7 @@ export function detectContradictions(
   for (const g of gitItems) {
     for (const l of logItems) {
       if (g.ms > l.ms + 300_000) {
-        contradictions.push({
+        pushUnique({
           evidence_a_id: g.item.id,
           evidence_b_id: l.item.id,
           description: `Git change (${g.item.source_reference}) occurred after log errors began.`,
@@ -171,7 +184,7 @@ export function detectContradictions(
       const a = findings[i];
       const b = findings[j];
       if (a.confidence > 0.7 && b.confidence < 0.3) {
-        contradictions.push({
+        pushUnique({
           evidence_a_id: ZERO_UUID,
           evidence_b_id: ZERO_UUID,
           description: `Agent '${a.agent_name}' has high confidence (${a.confidence.toFixed(2)}) while '${b.agent_name}' has low confidence (${b.confidence.toFixed(2)})`,
@@ -460,7 +473,7 @@ function generateProposals(
   const gitCandidates = evidence.filter(
     (e) =>
       (e.source_type === 'GIT_COMMIT' || e.source_type === 'GIT_DIFF') &&
-      Boolean(e.metadata.commit_hash),
+      isValidGitCommitHash(e.metadata.commit_hash),
   );
   if (gitCandidates.length > 0) {
     const commitHash = String(gitCandidates[0].metadata.commit_hash).trim();

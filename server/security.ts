@@ -194,6 +194,12 @@ const SAFE_K8S_NAME = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/i;
 const SAFE_GIT_SHA = /^[a-f0-9]{7,40}$/i;
 const SAFE_SERVICE_UNIT = /^[a-zA-Z0-9_.@-]{1,80}$/;
 
+export function isValidGitCommitHash(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (value !== value.trim()) return false;
+  return SAFE_GIT_SHA.test(value);
+}
+
 const SAFE_K8S_RESOURCES = new Set(['pods', 'pod', 'po', 'deployments', 'deployment', 'deploy', 'services', 'service', 'svc', 'events', 'replicasets', 'nodes']);
 const SAFE_K8S_FLAGS = new Set(['-n', '--namespace', '--tail', '--since', '--previous']);
 const SAFE_GIT_REVERT_FLAGS = new Set(['--no-edit']);
@@ -220,7 +226,7 @@ function validateTokenizedCommand(parts: string[]): { ok: boolean; reason?: stri
       if (flags.some((f) => !SAFE_GIT_REVERT_FLAGS.has(f))) {
         return { ok: false, reason: 'Unsafe or unsupported flag passed to git revert.' };
       }
-      if (!SAFE_GIT_SHA.test(sha)) {
+      if (!isValidGitCommitHash(sha)) {
         return { ok: false, reason: 'git revert requires a validated hexadecimal commit SHA (7-40 hex chars).' };
       }
       return { ok: true, note: 'Requires explicit human authorization (display-only; never auto-executed).' };

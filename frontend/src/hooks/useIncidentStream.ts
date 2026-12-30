@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { getActiveOrgId, getActiveToken } from '../api/client';
+import { api, getActiveOrgId } from '../api/client';
 import type { IncidentEvent } from '../types/events';
 
 const MAX_RETRIES = 8;
@@ -21,20 +21,23 @@ export function useIncidentStream(incidentId: string | undefined) {
 
   const connect = useCallback(async () => {
     if (!incidentId || unmountedRef.current) return;
-    let token: string | null = null;
+    let ticket: string | null = null;
     try {
-      token = await getActiveToken();
+      const res = await api.post<{ ticket: string; expires_at: string }>(
+        `/api/incidents/${encodeURIComponent(incidentId)}/ws-ticket`,
+      );
+      ticket = res.ticket;
     } catch {
       if (!unmountedRef.current) {
-        setError('Unable to retrieve authentication token for live stream.');
+        setError('Unable to retrieve stream authorization ticket.');
       }
       return;
     }
-    if (!token || unmountedRef.current) return;
+    if (!ticket || unmountedRef.current) return;
 
     const orgId = getActiveOrgId();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const params = new URLSearchParams({ token });
+    const params = new URLSearchParams({ ticket });
     if (orgId) params.set('org_id', orgId);
     const url = `${protocol}//${window.location.host}/api/incidents/${encodeURIComponent(incidentId)}/stream?${params.toString()}`;
 

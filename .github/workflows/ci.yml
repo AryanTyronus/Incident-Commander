@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, Test, Build & Package (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies (clean reproducible lockfile)
+        run: npm ci
+
+      - name: Type-check frontend and server
+        run: npm run lint
+
+      - name: Lint Firestore security rules
+        run: npm run lint:rules
+
+      - name: Run server and rules tests
+        run: npm run test:server
+
+      - name: Run frontend unit & accessibility tests
+        run: npm run test:frontend
+
+      - name: Build production frontend bundle
+        run: npm run build
+
+      - name: Build and verify Agensi skill package
+        run: |
+          npm run package:agensi
+          unzip -t release/agensi/incident-commander.zip
+
+      - name: Audit dependencies (high/critical)
+        run: npm audit --audit-level=high
+
+  integration-services:
+    name: PostgreSQL & Redis Integration Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: incident_commander
+          POSTGRES_PASSWORD: ci_ephemeral_pg_password
+          POSTGRES_DB: incident_commander
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U incident_commander -d incident_commander"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      NODE_ENV: production
+      STORAGE_MODE: postgres
+      DATABASE_URL: postgresql://incident_commander:ci_ephemeral_pg_password@127.0.0.1:5432/incident_commander
+      REDIS_URL: redis://127.0.0.1:6379
+      ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      APPROVAL_SIGNING_SECRET: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      WEBHOOK_REQUIRE_SIGNATURE: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Apply PostgreSQL migrations
+        run: node server/db/migrate.ts
+
+      - name: Smoke-test live Postgres + Redis distributed locking and WS tickets
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { randomUUID } from 'node:crypto';
+          import { buildPgPool } from './server/db/migrate.ts';
+          import { PostgresStore } from './server/db/postgresStore.ts';
+          import { createRedisCoordinator, setCoordinator } from './server/db/redis.ts';
+          import { setRepository } from './server/repository.ts';
+          import { startInvestigation } from './server/agents.ts';
+
+          const store = new PostgresStore(buildPgPool());
+          await store.init();
+          assert.equal((await store.ping()).ok, true);
+          setRepository(store);
+
+          const redis = createRedisCoordinator(process.env.REDIS_URL);
+          assert.equal((await redis.ping()).ok, true);
+          setCoordinator(redis);
+
+          // Verify Redis atomic lock ownership, renewal, and safe release
+          const k = `ci:${randomUUID()}`;
+          assert.equal(await redis.acquireJobLock(k, 'owner-a', 10000), true);
+          assert.equal(await redis.acquireJobLock(k, 'owner-b', 10000), false);
+          assert.equal(await redis.renewJobLock(k, 'owner-b', 10000), false);
+          assert.equal(await redis.renewJobLock(k, 'owner-a', 10000), true);
+          assert.equal(await redis.releaseJobLock(k, 'owner-b'), false);
+          assert.equal(await redis.releaseJobLock(k, 'owner-a'), true);
+
+          // Verify single-use WS ticket GETDEL semantics
+          const ticketHash = `th_${randomUUID()}`;
+          await redis.storeWsTicket(ticketHash, {
+            uid: 'u1',
+            email: 'u1@example.com',
+            orgId: 'o1',
+            incidentId: 'i1',
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          }, 60000);
+          const first = await redis.consumeWsTicket(ticketHash);
+          const second = await redis.consumeWsTicket(ticketHash);
+          assert.equal(first?.incidentId, 'i1');
+          assert.equal(second, null);
+
+          // Verify two concurrent startInvestigation calls produce exactly one 202 and one 409
+          const { org } = await store.ensureUserDefaultOrg({
+            uid: `ci_${randomUUID()}`,
+            email: `ci_${randomUUID().slice(0, 8)}@example.com`,
+            displayName: 'CI Runner',
+          });
+          const inc = await store.createIncident({
+            org_id: org.id,
+            project_id: null,
+            created_by: 'ci',
+            source: 'MANUAL',
+            title: 'CI concurrency check',
+            service: 'api',
+            environment: 'production',
+            severity: 'SEV2',
+            status: 'RECEIVED',
+            description: 'verify lock',
+            stack_traces: [],
+            raw_payload: {},
+          });
+          const [r1, r2] = await Promise.all([
+            startInvestigation(inc.id, org.id, { stepDelayMs: 50 }),
+            startInvestigation(inc.id, org.id, { stepDelayMs: 50 }),
+          ]);
+          const oks = [r1, r2].filter((r) => r.ok);
+          const conflicts = [r1, r2].filter((r) => !r.ok && r.status === 409);
+          assert.equal(oks.length, 1);
+          assert.equal(conflicts.length, 1);
+          if (oks[0].ok) await oks[0].done;
+
+          await redis.close();
+          await store.close();
+          console.log('Postgres + Redis integration checks passed.');
+          EOF
+
+  docker:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build production container image
+        run: docker build -t incident-commander:ci .
+
+      - name: Verify non-root user and Node 24 runtime
+        run: |
+          docker run --rm incident-commander:ci sh -c '
+            set -e
+            echo "Node version: $(node -v)"
+            echo "User: $(id -un)"
+            test "$(id -u)" -ne 0
+            node -v | grep -q "^v24\."
+          '

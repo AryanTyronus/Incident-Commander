@@ -17,7 +17,7 @@ Incident Commander connects your coding agent directly to a structured forensic 
 
 ## Hosting Prerequisites
 This Agent Skill connects to a self-hosted (or operator-hosted) Incident Commander server:
-- **Production:** Node.js 22+ (`24.12+` recommended for Firebase client SDK engines), PostgreSQL 16, Redis 7, `ENCRYPTION_KEY` (>= 32 chars), `APPROVAL_SIGNING_SECRET` (>= 32 chars), and a Firebase project (Google Sign-In).
+- **Production:** Node.js `>=24.15.0`, PostgreSQL 16, Redis 7, `ENCRYPTION_KEY` (>= 32 chars), `APPROVAL_SIGNING_SECRET` (>= 32 chars), and a Firebase project (Google Sign-In; restrict Web API keys by referrer/API and optionally enable App Check).
 - **Local evaluation:** Supports `STORAGE_MODE=dev-memory` in non-production environments.
 
 ## Security & Disclosure Checklist

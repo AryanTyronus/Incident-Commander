@@ -33,7 +33,7 @@ Incident-Commander is an **evidence-first AI incident investigation platform**. 
 ### How to Launch Locally
 
 **Prerequisites:**
-- **Node.js 22+** and **npm**
+- **Node.js >=24.15.0** and **npm**
 - A configured Firebase project with Google Sign-In enabled (`firebase-applet-config.json` is already present in the workspace root)
 - *(Optional)* **Ollama** running locally or remotely if you want LLM-enhanced 2-sentence RCA narrative summaries
 
@@ -201,9 +201,9 @@ In the **Investigation & Timeline** tab (`overview`):
   - **`runbook`** — Searches Markdown runbooks in `fixtures/runbooks/`.
   - Each card transitions cleanly through `Waiting` → `Queued` → `Running…` → `Completed` (or `Failed`).
 - **Findings** lists every structured finding emitted by the agents, showing `agent_name · finding_type`, confidence percentage, summary, and the count of linked evidence IDs.
-- **Live event timeline** streams real-time sequence-numbered events (`#1`, `#2`, `#3`, …) over an authenticated WebSocket (`WS /api/incidents/:id/stream?token=<idToken>`). On reconnect, the server replays all prior events so nothing is missed, and `useIncidentStream` deduplicates by `sequence`.
+- **Live event timeline** streams real-time sequence-numbered events (`#1`, `#2`, `#3`, …) over an authenticated WebSocket (`WS /api/incidents/:id/stream?ticket=<wst>`), authorized via a short-lived single-use ticket issued by `POST /api/incidents/:id/ws-ticket`. On reconnect, the server replays all prior events so nothing is missed, and `useIncidentStream` deduplicates by `sequence`.
 
-> **Tip:** If the header displays `Stream reconnecting`, check your network connection or reload the page—`useIncidentStream` automatically retries every 3 seconds with a fresh Firebase ID token.
+> **Tip:** If the header displays `Stream reconnecting`, check your network connection or reload the page—`useIncidentStream` automatically retries with exponential backoff using a fresh single-use stream ticket.
 
 ---
 

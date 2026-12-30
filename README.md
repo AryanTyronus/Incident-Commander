@@ -26,7 +26,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22+" />
+  <img src="https://img.shields.io/badge/Node.js-24.15%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24.15+" />
   <img src="https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Express-5.1-000000?style=flat-square&logo=express&logoColor=white" alt="Express 5" />
   <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19" />
@@ -371,9 +371,10 @@ Security controls implemented in `server/security.ts`, `server/auth.ts`, `server
 | **Remediation Safety Gate** | Structured binary/subcommand allowlist (`kubectl`: `get`/`describe`/`logs`/`rollout`; `git`: `status`/`log`/`diff`/`show`/`revert` with 7–40 char hex SHA check; `systemctl`: `status`; `curl` disallowed). Blocks `\|`, `&&`, `\|\|`, `;`, `>`, `<`, `$(`, `` ` ``, `..`, and newlines. |
 | **Approval Integrity** | Approver identity is derived strictly from `req.auth` (never query parameters). Blocked proposals return `403 SAFETY_BLOCKED`. Approved decisions issue HMAC-signed single-use tokens (`jti` tracked against replay). |
 | **Outbound SSRF Protection** | `assertSafeOutboundUrl` enforces HTTPS-only URLs, blocks localhost/loopback/RFC1918/link-local IPv4 ranges, and validates hostnames against provider allowlists (e.g., `hooks.slack.com`). |
-| **WebSocket Security** | Upgrade requests require valid `?token=`, verify org ownership of the incident, and cap concurrent connections at `20` per organization. |
+| **WebSocket Security** | Frontend exchanges a bearer token via `POST /api/incidents/:incidentId/ws-ticket` for a short-lived single-use `?ticket=` (`GETDEL` in Redis) bound to the exact incident and org, avoiding long-lived tokens in query strings. Legacy `?token=` remains supported for backward compatibility. Concurrent sockets are capped at `20` per organization, and Redis outages fail closed with HTTP `503`. |
+| **Payload & Input Hardening** | JSON request bodies exceeding `2 MB` return HTTP `413 PAYLOAD_TOO_LARGE` (malformed JSON returns `400 INVALID_JSON`). `metadata.commit_hash` is validated against `/^[a-f0-9]{7,40}$/i` before any command construction or rollback planning. |
 | **Logging & Rate Limits** | Request correlation IDs (`X-Request-Id`), recursive secret redaction (`redactForLog`), and sliding-window rate limits (`240 req/min` API, `60 req/min` webhooks). |
-| **Firestore Rules** | Deployed `firestore.rules` (linted with `@firebase/eslint-plugin-security-rules`) enforcing default-deny, owner-only user PII, member-scoped RBAC, immutable fields, and temporal integrity. |
+| **Firebase Key & Rules Hygiene** | Client Web API keys (`firebase-applet-config.json` / `VITE_FIREBASE_*`) are public identifiers for browser Auth/Firestore SDKs—never admin credentials. Restrict Web API keys by HTTP referrer & enabled APIs, and consider enabling Firebase App Check for production deployments. Deployed `firestore.rules` (linted with `@firebase/eslint-plugin-security-rules`) enforce default-deny, owner-only user PII, member-scoped RBAC, immutable fields, and temporal integrity. |
 
 ---
 
@@ -424,15 +425,15 @@ No committed screenshots are included in the repository yet. To add them, place 
 
 | Layer | Technology | Version / Notes |
 | --- | --- | --- |
-| **Runtime** | Node.js | `22+` (ESM, erasable TypeScript syntax) |
+| **Runtime** | Node.js | `>=24.15.0` (ESM, native TypeScript type-stripping, npm workspaces) |
 | **Backend** | Express + `ws` + Zod | Express `5.1`, `ws` `8.18`, Zod `4.6` |
 | **Auth & Cloud Mirror** | Firebase Auth & Cloud Firestore | `firebase` `13.5`, `firebase-admin` `14.7` (ID-token verification only) |
 | **Frontend** | React + TypeScript + Vite | React `19.2`, TypeScript `6.0`, Vite `8.2` |
 | **Styling & Charts** | Tailwind CSS + Recharts + Lucide | Tailwind CSS `4.3` (`@tailwindcss/vite`), Recharts `3.11`, `lucide-react` `1.96` |
 | **Routing** | React Router DOM | `7.18` |
-| **Runbook Retrieval** | Local Markdown + Cosine Similarity | `fixtures/runbooks/*.md` (zero external vector DB required) |
+| **Runbook Retrieval** | Local Markdown + Cosine Similarity | `fixtures/runbooks/*.md` (zero external vector DB required; `0.08` cosine threshold) |
 | **Optional LLM** | Ollama | Configurable via `OLLAMA_BASE_URL` & `OLLAMA_MODEL` |
-| **Testing & Linting** | `node:test`, `tsc`, ESLint | `@firebase/eslint-plugin-security-rules` |
+| **Testing & Linting** | `node:test`, Vitest, `tsc`, ESLint | `@firebase/eslint-plugin-security-rules` |
 
 ---
 
@@ -440,7 +441,7 @@ No committed screenshots are included in the repository yet. To add them, place 
 
 ### Prerequisites
 
-- **Node.js 22+** (`24.12+` recommended to satisfy `@firebase/*` client SDK engine requirements without `EBADENGINE` warnings) and **npm**
+- **Node.js >=24.15.0** and **npm** (satisfies all `@firebase/*` and `jsdom` engine requirements cleanly with zero `EBADENGINE` warnings)
 - **PostgreSQL 16** and **Redis 7** for production (`STORAGE_MODE=postgres`); optional for local `STORAGE_MODE=dev-memory`
 - A **Firebase project** with Authentication (Google provider) and Cloud Firestore configured (configurable via `VITE_FIREBASE_*` / `FIREBASE_PROJECT_ID` or bundled `firebase-applet-config.json`)
 - *(Optional)* **Ollama** running locally (loopback HTTP allowed) or remotely (HTTPS enforced by default) for narrative RCA summaries
@@ -554,7 +555,8 @@ All `/api/*` endpoints require `Authorization: Bearer <firebase_id_token_or_ic_a
 | `POST /api/remediations/:remediationId/approve` | `ENGINEER` | Issue signed single-use approval token (returns `403` if `BLOCKED`, `409` if decided) |
 | `POST /api/remediations/:remediationId/reject` | `ENGINEER` | Record rejection decision (returns `409` if already decided) |
 | `GET /api/incidents/:incidentId/events` | `VIEWER` | List sequence-ordered incident events |
-| `WS /api/incidents/:incidentId/stream?token=<jwt>` | `VIEWER` | Replay past events and stream live updates (max 20 sockets/org) |
+| `POST /api/incidents/:incidentId/ws-ticket` | `VIEWER` | Issue a 60s single-use WebSocket connection ticket scoped to this incident and org |
+| `WS /api/incidents/:incidentId/stream?ticket=<wst>` | `VIEWER` | Replay past events and stream live updates using single-use ticket (legacy `?token=` supported; max 20 sockets/org) |
 
 </details>
 
@@ -596,12 +598,12 @@ Incident-Commander/
 │   ├── auth.ts                       # Firebase ID token / API key auth & RBAC middleware
 │   ├── commercial.ts                 # Plan entitlements, quotas & integration verifiers
 │   ├── demo.ts                       # Deterministic SEV-1 payment-service generator
-│   ├── mcp.ts                        # Shared JSON-RPC 2.0 MCP server (8 tools)
-│   ├── security.ts                   # HMAC webhooks, command allowlist, tokens, SSRF, redaction
+│   ├── mcp.ts                        # Shared JSON-RPC 2.0 MCP server (10 tools)
+│   ├── security.ts                   # HMAC webhooks, command allowlist, commit SHA check, tokens, SSRF, redaction
 │   ├── store.ts                      # Org-scoped in-memory MultiTenantStore
 │   ├── types.ts                      # Shared TypeScript interfaces & state transitions
-│   ├── webhooks.ts                   # PagerDuty & Sentry payload normalizers
-│   └── __tests__/security.test.ts    # node:test security & deterministic invariant suite
+│   ├── webhooks.ts                   # PagerDuty & Sentry payload normalizers (incl. exception stack traces)
+│   └── __tests__/                    # node:test security, remediation, agensi & production regression suites
 ├── frontend/
 │   ├── index.html                    # Entry HTML (Plus Jakarta Sans & JetBrains Mono)
 │   ├── vite.config.ts                # Vite 8 + @tailwindcss/vite (builds to ../dist)
@@ -670,19 +672,20 @@ To be transparent about what is implemented vs. what would be required for high-
 - **Auth providers:** Google Sign-In is configured by default via Firebase Auth; email/password sign-in and password reset require enabling in the Firebase Console.
 - **Billing placeholder:** `STRIPE_SECRET_KEY` appears in `.env.example`, but live Stripe checkout/webhooks are not yet wired into `server.ts`. `GET /api/billing/status` honestly reports `configured: false`.
 - **Stateless MCP transport:** `POST /api/mcp` implements stateless Streamable HTTP (POST-only) and does not provide SSE GET streams or `Mcp-Session-Id` sessions.
-- **Node.js engine notice:** `@firebase/*` client SDK packages declare `engines.node >= 24.12.0`. This sandbox runs Node `v22.24.0` (which emits `EBADENGINE` warnings during `npm install`).
-- **No CI workflow committed yet:** Automated GitHub Actions workflows (`.github/workflows/`) have not been added.
-- **Review security rules:** Always review `firestore.rules` and configure production secrets before inviting external users.
+- **Node.js engine requirement:** `package.json` declares `engines.node >=24.15.0` to match `@firebase/*` (`>=24.12.0`) and `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). In environments still on Node `v22.24.0`, `npm install`/`npm ci` emits `EBADENGINE` warnings.
+- **CI workflow:** `.github/workflows/ci.yml` runs on Node `24` (type-checks, rules lint, unit tests, frontend build, Agensi ZIP check, `npm audit`, live PostgreSQL/Redis integration checks, and Docker image build). Live workflow execution occurs on GitHub Actions.
+- **Review security rules:** Always review `firestore.rules`, configure production secrets, restrict Firebase Web API keys by HTTP referrer & API, and enable Firebase App Check before inviting external users.
 
 ---
 
 ## Roadmap
 
 ### Implemented
-- [x] Node.js 22 / TypeScript / Express 5 backend with `ws` live streaming
-- [x] Multi-agent engine (`log_triage`, `git_forensics`, `runbook`) with immutable evidence IDs
-- [x] Contradiction detection, deterministic confidence breakdown, and idempotent RCA synthesis
-- [x] Structured command allowlist and HMAC-signed single-use human approval tokens
+- [x] Node.js `>=24.15.0` / TypeScript / Express 5 backend with ticket-authenticated `ws` live streaming and npm workspaces
+- [x] Distributed Redis investigation locking (atomic lease acquisition, renewal, safe Lua release) with PostgreSQL `23505` conflict handling
+- [x] Multi-agent engine (`log_triage`, `git_forensics`, `runbook`) with immutable evidence IDs and Sentry exception stack trace ingestion
+- [x] Contradiction detection (excluding reference docs from temporal penalties), deterministic confidence breakdown, and idempotent RCA synthesis
+- [x] Strict git commit SHA validation, structured command allowlist, and HMAC-signed single-use human approval tokens
 - [x] Multi-tenant `org_id` isolation, RBAC, SHA-256 API keys, and audit logs
 - [x] HMAC-SHA256 PagerDuty & Sentry webhook ingestion with replay protection
 - [x] Authenticated JSON-RPC 2.0 MCP endpoint (`POST /api/mcp`) and `skill/SKILL.md` package

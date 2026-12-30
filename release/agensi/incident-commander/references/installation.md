@@ -15,7 +15,7 @@ Copy the entire `incident-commander/` directory (keeping `SKILL.md`, `references
 
 You must have a reachable Incident Commander instance:
 
-- **Self-hosted production:** Requires Node.js `22+` (`24.12+` recommended to satisfy `@firebase/*` client SDK engine requirements without warnings), **PostgreSQL 16**, **Redis 7**, `ENCRYPTION_KEY` (>= 32 random chars), `APPROVAL_SIGNING_SECRET` (>= 32 random chars), and a Firebase project with Google Sign-In enabled.
+- **Self-hosted production:** Requires **Node.js `>=24.15.0`**, **PostgreSQL 16**, **Redis 7**, `ENCRYPTION_KEY` (>= 32 random chars), `APPROVAL_SIGNING_SECRET` (>= 32 random chars), and a Firebase project with Google Sign-In enabled.
 - **Local development:** Runs in `STORAGE_MODE=dev-memory` (non-production only) for quick evaluation.
 
 See the main repository's `docker-compose.yml` and `.env.example` for full hosting instructions.

@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { isInvestigationRunning, runInvestigationInBackground } from './agents.ts';
+import { startInvestigation } from './agents.ts';
 import { analyzeIncident } from './analysis.ts';
 import { hasRole } from './auth.ts';
 import { evaluateUsageQuota } from './commercial.ts';
 import { getRepository } from './repository.ts';
-import { issueApprovalToken } from './security.ts';
+import { isValidGitCommitHash, issueApprovalToken } from './security.ts';
 import {
   ApprovalStatus,
   IncidentSeverity,
@@ -379,10 +379,14 @@ export async function handleMcpRequest(req: Request, res: Response): Promise<voi
         }
         const now = new Date().toISOString();
         const metadata: Record<string, unknown> = { ...args.metadata, channel: 'mcp' };
+        if (metadata.commit_hash !== undefined && !isValidGitCommitHash(metadata.commit_hash)) {
+          rpcErr(res, id, -32602, 'Invalid commit_hash metadata: expected a 7-40 character hexadecimal git SHA.');
+          return;
+        }
         if (
           (args.source_type === SourceType.GIT_COMMIT || args.source_type === SourceType.GIT_DIFF) &&
           !metadata.commit_hash &&
-          /^[a-f0-9]{7,40}$/i.test(args.source_reference)
+          isValidGitCommitHash(args.source_reference)
         ) {
           metadata.commit_hash = args.source_reference;
         }
@@ -458,19 +462,23 @@ export async function handleMcpRequest(req: Request, res: Response): Promise<voi
           rpcErr(res, id, -32002, quota.warning ?? 'Investigation quota exceeded.');
           return;
         }
-        if (await isInvestigationRunning(incidentId, auth.orgId)) {
-          rpcErr(res, id, -32009, 'Investigation is already running.');
+        const started = await startInvestigation(incidentId, auth.orgId);
+        if (!started.ok) {
+          const code = started.status === 404 ? -32004 : started.status === 409 ? -32009 : -32000;
+          rpcErr(res, id, code, started.detail);
           return;
         }
         await repo.recordUsage(auth.orgId, { tool_calls: 1 });
-        setImmediate(() => {
-          void runInvestigationInBackground(incidentId, auth.orgId);
-        });
         rpcOk(res, id, {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ incident_id: incidentId, status: 'PLANNING', warning: quota.warning }),
+              text: JSON.stringify({
+                incident_id: incidentId,
+                job_id: started.jobId,
+                status: started.stage,
+                warning: quota.warning,
+              }),
             },
           ],
         });

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { hashContent } from './security.ts';
+import { hashContent, isValidGitCommitHash } from './security.ts';
 import { getRepository } from './repository.ts';
+import { getCoordinator } from './db/redis.ts';
 import {
   ACTIVE_STAGES,
   AgentRunStatus,
@@ -31,11 +32,36 @@ const STOP_WORDS = new Set([
   'may', 'after', 'before', 'check', 'all', 'none', 'more',
 ]);
 
-// Process-local lock guard preventing duplicate concurrent investigations per incident.
-const activeInvestigationLocks = new Set<string>();
+// Default distributed lock lease & minimum runbook cosine threshold.
+const DEFAULT_LOCK_TTL_MS = 60_000;
+export const MIN_RUNBOOK_SIMILARITY = 0.08;
+const INSTANCE_ID = `ic_${randomUUID().slice(0, 8)}`;
+
+// Track active detached investigations for graceful shutdown draining.
+const activeInvestigationPromises = new Set<Promise<unknown>>();
+const activeLocalLocks = new Set<string>();
 
 function lockKey(orgId: string, incidentId: string): string {
-  return `${orgId}:${incidentId}`;
+  return `inv:${orgId}:${incidentId}`;
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === '23505' || msg.includes('idx_investigation_jobs_active') || msg.includes('duplicate key value');
+}
+
+export async function drainActiveInvestigations(timeoutMs = 10_000): Promise<void> {
+  if (activeInvestigationPromises.size === 0) return;
+  const pending = Promise.allSettled(Array.from(activeInvestigationPromises));
+  await Promise.race([
+    pending,
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, timeoutMs);
+      t.unref();
+    }),
+  ]);
 }
 
 function tokenize(text: string): Map<string, number> {
@@ -252,8 +278,15 @@ async function runGitForensics(incident: IncidentRecord): Promise<Record<string,
   const seenHashes = new Set<string>();
 
   for (const item of [...commitItems, ...diffItems]) {
-    const hash = String(item.metadata.commit_hash || item.source_reference || '').slice(0, 12);
-    if (!hash || seenHashes.has(hash)) continue;
+    const rawMetaHash = item.metadata.commit_hash;
+    const candidateHash = isValidGitCommitHash(rawMetaHash)
+      ? rawMetaHash
+      : isValidGitCommitHash(item.source_reference)
+        ? item.source_reference
+        : '';
+    if (!candidateHash) continue;
+    const hash = candidateHash.slice(0, 12);
+    if (seenHashes.has(hash)) continue;
 
     const metaFiles = Array.isArray(item.metadata.files)
       ? (item.metadata.files as string[]).map(String)
@@ -370,7 +403,7 @@ async function runRunbookSearch(incident: IncidentRecord): Promise<Record<string
       doc,
       similarity: cosineSimilarity(queryTokens, doc.tokens),
     }))
-    .filter((m) => m.similarity > 0)
+    .filter((m) => m.similarity >= MIN_RUNBOOK_SIMILARITY)
     .sort((a, b) => b.similarity - a.similarity)
     .slice(0, 5);
 
@@ -491,35 +524,164 @@ async function persistState(orgId: string, incidentId: string, state: Investigat
 }
 
 export async function isInvestigationRunning(incidentId: string, orgId: string): Promise<boolean> {
-  if (activeInvestigationLocks.has(lockKey(orgId, incidentId))) return true;
+  if (activeLocalLocks.has(lockKey(orgId, incidentId))) return true;
   const existing = await getRepository().getInvestigation(incidentId, orgId);
   return existing !== null && ACTIVE_STAGES.has(existing.stage);
+}
+
+export interface InvestigationOptions {
+  customTasks?: Array<{
+    name: string;
+    purpose: string;
+    execute: () => Record<string, unknown> | Promise<Record<string, unknown>>;
+  }>;
+  stepDelayMs?: number;
+  lockTtlMs?: number;
+}
+
+export type StartInvestigationResult =
+  | { ok: true; jobId: string; stage: 'PLANNING'; done: Promise<InvestigationState | null> }
+  | { ok: false; status: 404 | 409 | 503; error: string; detail: string };
+
+/**
+ * Safe distributed investigation launcher:
+ * 1. Acquires Redis distributed lock with unique owner token & TTL (fails 503 on Redis outage).
+ * 2. Creates investigation_jobs row before returning 202 (catches PG 23505 -> 409 and releases lock).
+ * 3. Renews lock lease periodically while running; releases lock safely in finally.
+ * 4. Wraps detached execution so background errors never produce unhandled rejections.
+ */
+export async function startInvestigation(
+  incidentId: string,
+  orgId: string,
+  options?: InvestigationOptions,
+): Promise<StartInvestigationResult> {
+  const repo = getRepository();
+  const coordinator = getCoordinator();
+
+  const incident = await repo.getIncident(incidentId, orgId);
+  if (!incident) {
+    return { ok: false, status: 404, error: 'NOT_FOUND', detail: 'Incident not found' };
+  }
+
+  const key = lockKey(orgId, incidentId);
+  const ownerId = `${INSTANCE_ID}:${randomUUID()}`;
+  const lockTtlMs = Math.max(1500, options?.lockTtlMs ?? DEFAULT_LOCK_TTL_MS);
+
+  let acquired = false;
+  try {
+    acquired = await coordinator.acquireJobLock(key, ownerId, lockTtlMs);
+  } catch (err) {
+    console.error('[agents] Redis lock acquisition failed:', err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      status: 503,
+      error: 'COORDINATOR_UNAVAILABLE',
+      detail: 'Distributed investigation coordinator is temporarily unavailable.',
+    };
+  }
+  if (!acquired) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'CONFLICT',
+      detail: `Investigation already running for ${incidentId}`,
+    };
+  }
+
+  let job;
+  try {
+    job = await repo.createInvestigationJob(orgId, incidentId);
+    await repo.updateInvestigationJob(job.id, {
+      status: 'RUNNING',
+      attempts: 1,
+      locked_by: ownerId,
+      locked_until: new Date(Date.now() + lockTtlMs).toISOString(),
+    });
+  } catch (err) {
+    await coordinator.releaseJobLock(key, ownerId).catch(() => {});
+    if (isPgUniqueViolation(err)) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'CONFLICT',
+        detail: `Investigation already running for ${incidentId}`,
+      };
+    }
+    console.error('[agents] Failed to create investigation job:', err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      status: 503,
+      error: 'STORAGE_UNAVAILABLE',
+      detail: 'Unable to persist investigation job right now.',
+    };
+  }
+
+  activeLocalLocks.add(key);
+
+  const done = executeInvestigationBody(incident, job.id, key, ownerId, lockTtlMs, options).catch(
+    (err) => {
+      console.error(
+        `[agents] Uncaught error in background investigation ${incidentId}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    },
+  );
+  activeInvestigationPromises.add(done);
+  void done.finally(() => {
+    activeInvestigationPromises.delete(done);
+  });
+
+  return { ok: true, jobId: job.id, stage: 'PLANNING', done };
 }
 
 export async function runInvestigationInBackground(
   incidentId: string,
   orgId: string,
-  options?: {
-    customTasks?: Array<{
-      name: string;
-      purpose: string;
-      execute: () => Record<string, unknown> | Promise<Record<string, unknown>>;
-    }>;
-    stepDelayMs?: number;
-  },
+  options?: InvestigationOptions,
+): Promise<InvestigationState | null> {
+  const started = await startInvestigation(incidentId, orgId, options);
+  if (!started.ok) return null;
+  return started.done;
+}
+
+async function executeInvestigationBody(
+  incident: IncidentRecord,
+  jobId: string,
+  key: string,
+  ownerId: string,
+  lockTtlMs: number,
+  options?: InvestigationOptions,
 ): Promise<InvestigationState | null> {
   const repo = getRepository();
-  const incident = await repo.getIncident(incidentId, orgId);
-  if (!incident) return null;
+  const coordinator = getCoordinator();
+  const incidentId = incident.id;
+  const orgId = incident.org_id;
+  const job = { id: jobId };
 
-  const key = lockKey(orgId, incidentId);
-  if (activeInvestigationLocks.has(key)) {
-    return (await repo.getInvestigation(incidentId, orgId))?.state ?? null;
-  }
-  activeInvestigationLocks.add(key);
-
-  const job = await repo.createInvestigationJob(orgId, incidentId);
-  await repo.updateInvestigationJob(job.id, { status: 'RUNNING', attempts: 1 });
+  let lockLost = false;
+  const renewIntervalMs = Math.max(500, Math.floor(lockTtlMs / 3));
+  const renewTimer = setInterval(() => {
+    void coordinator
+      .renewJobLock(key, ownerId, lockTtlMs)
+      .then((ok) => {
+        if (!ok) {
+          lockLost = true;
+          console.error(`[agents] Lost distributed lock lease for ${key} (owner ${ownerId}).`);
+        } else {
+          void repo
+            .updateInvestigationJob(job.id, {
+              locked_until: new Date(Date.now() + lockTtlMs).toISOString(),
+            })
+            .catch(() => {});
+        }
+      })
+      .catch((err) => {
+        lockLost = true;
+        console.error('[agents] Lock renewal error:', err instanceof Error ? err.message : String(err));
+      });
+  }, renewIntervalMs);
+  renewTimer.unref();
 
   const stepDelay = options?.stepDelayMs ?? 180;
   const startedAt = new Date().toISOString();
@@ -551,6 +713,7 @@ export async function runInvestigationInBackground(
     }
 
     if (stepDelay > 0) await delay(stepDelay);
+    if (lockLost) throw new Error('Investigation lock lease was lost; aborting safely.');
 
     const tasks = options?.customTasks ?? [
       {
@@ -593,6 +756,7 @@ export async function runInvestigationInBackground(
     });
 
     for (const task of tasks) {
+      if (lockLost) throw new Error('Investigation lock lease was lost; aborting safely.');
       const run = state.active_runs.find((r) => r.agent_name === task.name);
       if (!run) continue;
 
@@ -699,25 +863,39 @@ export async function runInvestigationInBackground(
     state.current_stage = InvestigationStage.FAILED;
     state.completed_at = new Date().toISOString();
     state.errors.push(msg);
-    await persistState(orgId, incidentId, state);
+    try {
+      await persistState(orgId, incidentId, state);
+    } catch {
+      // Best-effort failure persistence.
+    }
     try {
       await repo.updateIncidentStatus(incidentId, orgId, IncidentStatus.FAILED, { allowSame: true });
     } catch {
       // Preserve terminal status if already transitioned.
     }
-    await repo.updateInvestigationJob(job.id, {
-      status: 'FAILED',
-      last_error: msg,
-      completed_at: state.completed_at,
-    });
-    await repo.publishEvent({
-      org_id: orgId,
-      incident_id: incidentId,
-      event_type: 'INVESTIGATION_FAILED',
-      payload: { error: msg },
-    });
+    try {
+      await repo.updateInvestigationJob(job.id, {
+        status: 'FAILED',
+        last_error: msg,
+        completed_at: state.completed_at,
+      });
+    } catch {
+      // Best-effort job status update.
+    }
+    try {
+      await repo.publishEvent({
+        org_id: orgId,
+        incident_id: incidentId,
+        event_type: 'INVESTIGATION_FAILED',
+        payload: { error: msg },
+      });
+    } catch {
+      // Best-effort failure event publish.
+    }
     return state;
   } finally {
-    activeInvestigationLocks.delete(key);
+    clearInterval(renewTimer);
+    activeLocalLocks.delete(key);
+    await coordinator.releaseJobLock(key, ownerId).catch(() => {});
   }
 }

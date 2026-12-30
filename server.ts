@@ -1,11 +1,11 @@
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
-import { isInvestigationRunning, runInvestigationInBackground } from './server/agents.ts';
+import { drainActiveInvestigations, startInvestigation } from './server/agents.ts';
 import { analyzeIncident } from './server/analysis.ts';
 import { authenticateWsToken, requireAuth, requireRole } from './server/auth.ts';
 import {
@@ -16,7 +16,7 @@ import {
 } from './server/commercial.ts';
 import { buildPgPool } from './server/db/migrate.ts';
 import { PostgresStore } from './server/db/postgresStore.ts';
-import { createRedisCoordinator } from './server/db/redis.ts';
+import { createRedisCoordinator, setCoordinator } from './server/db/redis.ts';
 import { runPostgresRetentionCleanup } from './server/db/retention.ts';
 import { createDemoIncident } from './server/demo.ts';
 import { handleMcpRequest } from './server/mcp.ts';
@@ -24,6 +24,7 @@ import { getRepository, setRepository } from './server/repository.ts';
 import {
   generateApiKey,
   hashToken,
+  isValidGitCommitHash,
   issueApprovalToken,
   redactForLog,
   validateProductionSecrets,
@@ -57,6 +58,7 @@ const ALLOWED_ORIGINS = new Set(
 );
 
 const coordinator = createRedisCoordinator();
+setCoordinator(coordinator);
 let activePgStore: PostgresStore | null = null;
 let retentionTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -368,6 +370,46 @@ async function handleWebhookIngestion(
     stack_traces: normalized.stack_traces,
     raw_payload: normalized.sanitized_payload,
   });
+
+  // Persist webhook stack traces (e.g. Sentry) as deduplicated STACK_TRACE evidence records.
+  if (normalized.stack_traces.length > 0) {
+    const now = new Date().toISOString();
+    for (let i = 0; i < normalized.stack_traces.length; i += 1) {
+      const trace = normalized.stack_traces[i];
+      if (!trace || !trace.trim()) continue;
+      const { record: evidence, inserted } = await repo.addEvidence({
+        id: randomUUID(),
+        org_id: orgId,
+        incident_id: incident.id,
+        source_type: SourceType.STACK_TRACE,
+        source_reference: `${normalized.service}/${provider.toLowerCase()}-stacktrace-${i + 1}.txt`,
+        content: trace,
+        timestamp: now,
+        metadata: {
+          provider,
+          external_event_id: normalized.external_event_id,
+          channel: 'webhook',
+          trace_index: i,
+        },
+        created_at: now,
+      });
+      if (inserted) {
+        const ev = await repo.publishEvent({
+          org_id: orgId,
+          incident_id: incident.id,
+          event_type: 'EVIDENCE_ADDED',
+          source: provider,
+          payload: {
+            source_type: evidence.source_type,
+            source_reference: evidence.source_reference,
+            evidence_id: evidence.id,
+            channel: 'webhook',
+          },
+        });
+        void coordinator.publishIncidentEvent(ev).catch(() => {});
+      }
+    }
+  }
 
   // Promote PagerDuty integration status only after a real signed delivery arrives.
   if (provider === 'PAGERDUTY') {
@@ -1238,10 +1280,17 @@ app.post('/api/incidents/:incidentId/evidence', requireRole(OrgRole.ENGINEER, Or
   }
   const now = new Date().toISOString();
   const metadata: Record<string, unknown> = { ...parsed.data.metadata };
+  if (metadata.commit_hash !== undefined && !isValidGitCommitHash(metadata.commit_hash)) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      detail: 'Invalid commit_hash metadata: expected a 7-40 character hexadecimal git SHA.',
+    });
+    return;
+  }
   if (
     (parsed.data.source_type === SourceType.GIT_COMMIT || parsed.data.source_type === SourceType.GIT_DIFF) &&
     !metadata.commit_hash &&
-    /^[a-f0-9]{7,40}$/i.test(parsed.data.source_reference)
+    isValidGitCommitHash(parsed.data.source_reference)
   ) {
     metadata.commit_hash = parsed.data.source_reference;
   }
@@ -1288,21 +1337,54 @@ app.post('/api/incidents/:incidentId/investigate', requireRole(OrgRole.ENGINEER,
     res.status(403).json({ error: 'QUOTA_EXCEEDED', detail: quota.warning });
     return;
   }
-  if (await isInvestigationRunning(incidentId, orgId)) {
-    res.status(409).json({ error: 'CONFLICT', detail: `Investigation already running for ${incidentId}` });
+  const started = await startInvestigation(incidentId, orgId);
+  if (!started.ok) {
+    res.status(started.status).json({ error: started.error, detail: started.detail });
     return;
   }
 
-  setImmediate(() => {
-    void runInvestigationInBackground(incidentId, orgId);
-  });
-
   res.status(202).json({
     incident_id: incidentId,
-    investigation_status: InvestigationStage.PLANNING,
+    job_id: started.jobId,
+    investigation_status: started.stage,
     message: 'Investigation accepted and running in the background',
     quota_warning: quota.warning,
   });
+});
+
+app.post('/api/incidents/:incidentId/ws-ticket', async (req, res) => {
+  const repo = getRepository();
+  const auth = req.auth!;
+  const incidentId = paramStr(req.params.incidentId);
+  const incident = await repo.getIncident(incidentId, auth.orgId);
+  if (!incident) {
+    res.status(404).json({ error: 'NOT_FOUND', detail: 'Incident not found' });
+    return;
+  }
+  const ttlMs = 60_000;
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  const ticket = `wst_${randomBytes(24).toString('hex')}`;
+  try {
+    await coordinator.storeWsTicket(
+      hashToken(ticket),
+      {
+        uid: auth.uid,
+        email: auth.email,
+        orgId: auth.orgId,
+        incidentId,
+        expiresAt,
+      },
+      ttlMs,
+    );
+  } catch (err) {
+    console.error('Failed to issue WebSocket ticket:', err instanceof Error ? err.message : String(err));
+    res.status(503).json({
+      error: 'COORDINATOR_UNAVAILABLE',
+      detail: 'Live event coordinator is temporarily unavailable.',
+    });
+    return;
+  }
+  res.status(201).json({ ticket, expires_at: expiresAt });
 });
 
 app.get('/api/incidents/:incidentId/investigation', async (req, res) => {
@@ -1666,9 +1748,18 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'NOT_FOUND', detail: 'API endpoint not found.' });
 });
 
-// Safe global error handler (handles invalid JSON bodies without leaking stack traces)
+// Safe global error handler (handles oversized & malformed JSON bodies without leaking stack traces)
 app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+  const errObj = err && typeof err === 'object' ? (err as { type?: string; status?: number; statusCode?: number }) : {};
+  if (errObj.type === 'entity.too.large' || errObj.status === 413 || errObj.statusCode === 413) {
+    res.status(413).json({
+      error: 'PAYLOAD_TOO_LARGE',
+      detail: 'Request body exceeds the maximum allowed size of 2 MB.',
+      request_id: req.requestId,
+    });
+    return;
+  }
+  if (errObj.type === 'entity.parse.failed') {
     res.status(400).json({ error: 'INVALID_JSON', detail: 'Malformed JSON request body.', request_id: req.requestId });
     return;
   }
@@ -1744,62 +1835,166 @@ async function start(): Promise<void> {
   // Authenticated WebSocket streaming multiplexed onto port 3000
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (request, socket, head) => {
+    socket.on('error', () => {
+      // Prevent uncaught socket errors on abrupt disconnects during upgrade
+    });
+    let slotAcquiredForOrg: string | null = null;
+    const releaseUpgradeSlot = () => {
+      if (!slotAcquiredForOrg) return;
+      const orgKey = slotAcquiredForOrg;
+      slotAcquiredForOrg = null;
+      const remaining = Math.max(0, (wsConnectionsByOrg.get(orgKey) ?? 1) - 1);
+      if (remaining === 0) wsConnectionsByOrg.delete(orgKey);
+      else wsConnectionsByOrg.set(orgKey, remaining);
+    };
+
     void (async () => {
-      const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
-      const match = url.pathname.match(/^\/api\/incidents\/([^/]+)\/stream$/);
-      if (!match) {
-        socket.destroy();
-        return;
+      try {
+        const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+        const match = url.pathname.match(/^\/api\/incidents\/([^/]+)\/stream$/);
+        if (!match) {
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const incidentId = decodeURIComponent(match[1]);
+
+        if (coordinator.enabled) {
+          const redisPing = await coordinator.ping();
+          if (!redisPing.ok) {
+            socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        }
+
+        const ticket = url.searchParams.get('ticket');
+        const token = url.searchParams.get('token');
+        const requestedOrgId = url.searchParams.get('org_id') ?? undefined;
+        let orgId: string | null = null;
+
+        if (ticket) {
+          const consumed = await coordinator.consumeWsTicket(hashToken(ticket));
+          if (!consumed || consumed.incidentId !== incidentId) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          if (requestedOrgId && requestedOrgId !== consumed.orgId) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          orgId = consumed.orgId;
+        } else {
+          const auth = await authenticateWsToken(token, requestedOrgId);
+          if (!auth) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          orgId = auth.orgId;
+        }
+
+        if (!(await getRepository().getIncident(incidentId, orgId))) {
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const currentWsCount = wsConnectionsByOrg.get(orgId) ?? 0;
+        if (currentWsCount >= MAX_WS_PER_ORG) {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wsConnectionsByOrg.set(orgId, currentWsCount + 1);
+        slotAcquiredForOrg = orgId;
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          const handoffOrg = slotAcquiredForOrg;
+          slotAcquiredForOrg = null; // Ownership transferred to connection handler
+          wss.emit('connection', ws, incidentId, handoffOrg ?? orgId);
+        });
+      } catch (err) {
+        releaseUpgradeSlot();
+        console.error('[ws] upgrade error:', err instanceof Error ? err.message : String(err));
+        try {
+          if (!socket.destroyed) {
+            socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+            socket.destroy();
+          }
+        } catch {
+          // Socket already closed
+        }
       }
-      const token = url.searchParams.get('token');
-      const requestedOrgId = url.searchParams.get('org_id') ?? undefined;
-      const auth = await authenticateWsToken(token, requestedOrgId);
-      if (!auth) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      const incidentId = decodeURIComponent(match[1]);
-      if (!(await getRepository().getIncident(incidentId, auth.orgId))) {
-        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      const currentWsCount = wsConnectionsByOrg.get(auth.orgId) ?? 0;
-      if (currentWsCount >= MAX_WS_PER_ORG) {
-        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      wsConnectionsByOrg.set(auth.orgId, currentWsCount + 1);
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, incidentId, auth.orgId);
-      });
     })();
   });
 
   wss.on('connection', (ws: WebSocket, incidentId: string, orgId: string) => {
     const repo = getRepository();
     const sentIds = new Set<string>();
-    const sendUnique = (event: { id: string; org_id: string }) => {
-      if (event.org_id !== orgId || ws.readyState !== WebSocket.OPEN || sentIds.has(event.id)) return;
-      sentIds.add(event.id);
-      ws.send(JSON.stringify(event));
+    let closed = false;
+    let slotReleased = false;
+
+    const releaseSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      const remaining = Math.max(0, (wsConnectionsByOrg.get(orgId) ?? 1) - 1);
+      if (remaining === 0) wsConnectionsByOrg.delete(orgId);
+      else wsConnectionsByOrg.set(orgId, remaining);
     };
 
-    void repo.listEvents(incidentId, orgId).then((events) => {
-      for (const event of events) {
-        sendUnique(event);
+    const sendUnique = (event: { id: string; org_id: string }) => {
+      if (closed || event.org_id !== orgId || ws.readyState !== WebSocket.OPEN || sentIds.has(event.id)) return;
+      sentIds.add(event.id);
+      try {
+        ws.send(JSON.stringify(event));
+      } catch {
+        // Ignore send errors on closing sockets
       }
-    });
+    };
+
+    void repo
+      .listEvents(incidentId, orgId)
+      .then((events) => {
+        for (const event of events) {
+          sendUnique(event);
+        }
+      })
+      .catch((err) => {
+        console.error('[ws] replay listEvents failed:', err instanceof Error ? err.message : String(err));
+      });
 
     const unsubscribeLocal = repo.subscribe(incidentId, sendUnique);
     let unsubscribeRedis: (() => Promise<void>) | null = null;
     if (coordinator.enabled) {
-      void coordinator.subscribeIncidentEvents(incidentId, sendUnique).then((unsub) => {
-        unsubscribeRedis = unsub;
-      });
+      void coordinator
+        .subscribeIncidentEvents(incidentId, sendUnique)
+        .then((unsub) => {
+          if (closed) {
+            void unsub().catch(() => {});
+          } else {
+            unsubscribeRedis = unsub;
+          }
+        })
+        .catch((err) => {
+          console.error('[ws] Redis subscribe failed:', err instanceof Error ? err.message : String(err));
+          if (!closed && ws.readyState === WebSocket.OPEN) {
+            ws.close(1011, 'Event coordinator unavailable');
+          }
+        });
     }
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribeLocal();
+      if (unsubscribeRedis) {
+        const fn = unsubscribeRedis;
+        unsubscribeRedis = null;
+        void fn().catch(() => {});
+      }
+      releaseSlot();
+    };
 
     ws.on('message', (data) => {
       if (data.toString() === 'ping' && ws.readyState === WebSocket.OPEN) {
@@ -1807,11 +2002,12 @@ async function start(): Promise<void> {
       }
     });
 
+    ws.on('error', () => {
+      cleanup();
+    });
+
     ws.on('close', () => {
-      unsubscribeLocal();
-      if (unsubscribeRedis) void unsubscribeRedis();
-      const remaining = Math.max(0, (wsConnectionsByOrg.get(orgId) ?? 1) - 1);
-      wsConnectionsByOrg.set(orgId, remaining);
+      cleanup();
     });
   });
 
@@ -1890,6 +2086,7 @@ export function removeStyle(id) {
     if (retentionTimer) clearInterval(retentionTimer);
     wss.close();
     server.close();
+    await drainActiveInvestigations(10_000);
     await Promise.allSettled([
       coordinator.close(),
       activePgStore ? activePgStore.close() : Promise.resolve(),

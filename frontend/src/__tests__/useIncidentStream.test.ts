@@ -1,11 +1,13 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const mockGetActiveToken = vi.fn<() => Promise<string | null>>();
+const mockApiPost = vi.fn<(path: string) => Promise<{ ticket: string; expires_at: string }>>();
 const mockGetActiveOrgId = vi.fn<() => string | null>();
 
 vi.mock('../api/client', () => ({
-  getActiveToken: () => mockGetActiveToken(),
+  api: {
+    post: (path: string) => mockApiPost(path),
+  },
   getActiveOrgId: () => mockGetActiveOrgId(),
 }));
 
@@ -39,7 +41,7 @@ async function flushMicrotasks() {
 describe('useIncidentStream', () => {
   beforeEach(() => {
     MockWebSocket.instances = [];
-    mockGetActiveToken.mockResolvedValue('test-id-token');
+    mockApiPost.mockResolvedValue({ ticket: 'wst_test_ticket', expires_at: '2099-01-01T00:00:00.000Z' });
     mockGetActiveOrgId.mockReturnValue('org-1');
     (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
   });
@@ -49,12 +51,14 @@ describe('useIncidentStream', () => {
     vi.clearAllMocks();
   });
 
-  it('establishes authenticated connection on mount', async () => {
+  it('establishes ticket-authenticated connection on mount without exposing bearer token', async () => {
     renderHook(() => useIncidentStream('inc-1'));
     await flushMicrotasks();
+    expect(mockApiPost).toHaveBeenCalledWith('/api/incidents/inc-1/ws-ticket');
     expect(MockWebSocket.instances.length).toBe(1);
     expect(MockWebSocket.instances[0].url).toContain('inc-1');
-    expect(MockWebSocket.instances[0].url).toContain('token=test-id-token');
+    expect(MockWebSocket.instances[0].url).toContain('ticket=wst_test_ticket');
+    expect(MockWebSocket.instances[0].url).not.toContain('token=');
     expect(MockWebSocket.instances[0].url).toContain('org_id=org-1');
   });
 
@@ -65,19 +69,19 @@ describe('useIncidentStream', () => {
     expect(pathname).toBe('/api/incidents/inc-1/stream');
   });
 
-  it('does not open socket when auth token is unavailable', async () => {
-    mockGetActiveToken.mockResolvedValue(null);
+  it('does not open socket when ticket is empty', async () => {
+    mockApiPost.mockResolvedValue({ ticket: '', expires_at: '2099-01-01T00:00:00.000Z' });
     renderHook(() => useIncidentStream('inc-1'));
     await flushMicrotasks();
     expect(MockWebSocket.instances.length).toBe(0);
   });
 
-  it('sets error when token retrieval rejects', async () => {
-    mockGetActiveToken.mockRejectedValue(new Error('auth failed'));
+  it('sets error when ticket retrieval rejects', async () => {
+    mockApiPost.mockRejectedValue(new Error('auth failed'));
     const { result } = renderHook(() => useIncidentStream('inc-1'));
     await flushMicrotasks();
     expect(MockWebSocket.instances.length).toBe(0);
-    expect(result.current.error).toMatch(/authentication token/i);
+    expect(result.current.error).toMatch(/ticket/i);
   });
 
   it('sets connected to true on open and clears prior errors', async () => {
