@@ -38,6 +38,7 @@
 
 <p>
   <a href="docs/USER_GUIDE.md"><strong>User Guide</strong></a> ·
+  <a href="#product-demo">Product Demo</a> ·
   <a href="#-quick-start">Quick Start</a> ·
   <a href="#-how-it-works">How It Works</a> ·
   <a href="#-architecture-overview">Architecture</a> ·
@@ -52,17 +53,17 @@
 
 ---
 
-<!-- DEMO PLACEHOLDER: Replace with a recorded GIF or WebM walkthrough -->
+## Product Demo
+
+Watch a three-minute product demonstration of Incident Commander's architecture, MCP integration, investigation workflow, evidence-backed RCA, and human-approved remediation.
+
 <div align="center">
-  <table>
-    <tr>
-      <td align="center">
-        <strong>Interactive Demo Preview (Placeholder)</strong><br />
-        <sub><em>Attach a recorded walkthrough GIF at <code>docs/assets/demo.gif</code> showing: Replay Demo Incident → Live WebSocket Agent Stream → Deterministic RCA Breakdown → Signed Human Approval.</em></sub>
-      </td>
-    </tr>
-  </table>
+  <video src="https://github.com/user-attachments/assets/d0054310-4266-4ff8-a7c5-4602247c0bd8" controls="controls" preload="none" poster="docs/assets/incident-commander-demo-thumbnail.png" width="960">
+    Your browser does not support embedded video.
+  </video>
 </div>
+
+<!-- The MP4 is hosted as a GitHub user attachment; only the thumbnail is stored in this repository. -->
 
 ---
 
@@ -108,9 +109,11 @@ Most AI incident tools wrap a generic chat prompt around pasted logs and let an 
 
 - **Deterministic investigation engine:** Confidence is computed mathematically from evidence coverage, temporal alignment, cross-source correlation, runbook matches, contradictions, and missing data—never invented by an LLM.
 - **Evidence-first provenance:** Every finding and hypothesis links back to immutable evidence records (`LOG`, `STACK_TRACE`, `GIT_COMMIT`, `GIT_DIFF`, `RUNBOOK`, `POSTMORTEM`) with explicit IDs.
+- **Traceable investigation schema:** RCA hypotheses carry only linked evidence IDs, deterministic finding-based confidence reasoning, commit/deployment context, and explicit uncertainty. Ruled-out hypotheses are separate and remain empty until evidence is sufficient. UTC deployment-to-first-error timelines distinguish missing timestamps from zero gaps.
 - **Explicit uncertainty:** Conflicting timestamps, commits occurring after error onset, and agent confidence disagreements actively reduce the confidence score and surface in the RCA report.
 - **Idempotent RCA synthesis:** Re-running `POST /api/incidents/:incidentId/analyze` returns the existing analysis and preserves prior remediation approval decisions without creating duplicates.
 - **Safety-gated human approval:** Every proposed remediation command passes a structured binary/subcommand allowlist before review. Approving a decision issues an HMAC-signed single-use token—**no production command is ever auto-executed.**
+- **Remediation review context:** Proposals include reversibility classification, snapshot requirements and availability, rollback-versus-roll-forward reasoning, verification guidance, approval requirements, and organization-scoped idempotency keys. Unknown reversibility requires human approval; execution remains disabled.
 - **One engine, two channels:** Operate through the multi-tenant React SaaS workspace *or* invoke the exact same authenticated investigation pipeline from Claude Code, OpenAI Codex, and Cursor via `POST /api/mcp`.
 
 ---
@@ -748,9 +751,9 @@ Licensed under the [MIT License](LICENSE) — Copyright © 2026 Aryan Das.
 ## Production Remediation Architecture & Operations
 
 ### Persistence & Readiness Gate
-- **PostgreSQL 16 + Redis 7 (`docker-compose.yml`):** Full relational schema (`db/migrations/001_initial_schema.sql`), transactional `FOR UPDATE` state transitions, unique-index evidence/finding deduplication, `CHECK (execution_enabled = FALSE)`, and AES-256-GCM secret encryption (`server/db/crypto.ts`).
+- **PostgreSQL 16 + Redis 7 (`docker-compose.yml`):** Relational schema migrations `001`–`004`, transactional `FOR UPDATE` state transitions, unique-index evidence/finding/remediation idempotency, approval gates for unknown or irreversible actions, `CHECK (execution_enabled = FALSE)`, and AES-256-GCM secret encryption (`server/db/crypto.ts`).
 - **Fail-closed production readiness (`/ready`):** When `NODE_ENV=production` or `STORAGE_MODE=postgres`, `/ready` returns HTTP `503` if PostgreSQL, Redis, or required signing/encryption secrets are missing. In local development/test mode without `DATABASE_URL`, the server transparently runs on bounded in-memory stores.
-- **Database backup & recovery:** Schedule `pg_dump` backups for PostgreSQL and run `db/migrations/001_initial_schema.sql` via `runMigrations()` on deploy. Run periodic retention cleanup via `server/db/retention.ts`.
+- **Database backup & recovery:** Schedule `pg_dump` backups for PostgreSQL and run all versioned `db/migrations/*.sql` files via `runMigrations()` on deploy. Run periodic retention cleanup via `server/db/retention.ts`.
 
 ### Hardened Security & API Additions
 - **Invitations workflow:** Direct synthetic member creation (`POST /api/orgs/members`) is disabled (`400 USE_INVITATIONS`). Use `GET/POST/DELETE /api/orgs/invitations` and `POST /api/invitations/accept`.

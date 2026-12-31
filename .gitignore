@@ -11,11 +11,36 @@ __pycache__/
 
 # Environment
 .env
+.env.*
+!.env.example
 .local/
+
+# Dependencies and generated builds
+node_modules/
+coverage/
+
+# macOS
+.DS_Store
+
+# npm debug logs
+npm-debug.log*
 
 # Data
 data/*.db
 data/*.sqlite
+
+# Local demo execution reports
+/AGENSI_DEMO_RESULT.md
+/DEMO_EXECUTION_REPORT.md
+
+# Remotion generated video output, cache, and temporary renders
+/incident-commander-video/out/
+.remotion/
+.remotion-cache/
+remotion-cache/
+remotion-temp/
+remotion-*.tmp
+*.remotion.tmp
 
 # IDE
 .vscode/
