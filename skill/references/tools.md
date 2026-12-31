@@ -47,7 +47,7 @@ Auth: `Authorization: Bearer <ic_api_key_or_firebase_id_token>`
 
 ### 5. `get_investigation` (`VIEWER`+)
 - Input: `{ incident_id: string (required) }`
-- Output: `{ id, org_id, incident_id, stage, state: { active_runs, completed_runs, failed_runs, findings, errors, started_at, completed_at }, created_at, updated_at }`.
+- Output: `{ id, org_id, incident_id, stage, state: { active_runs, completed_runs, failed_runs, findings, errors, started_at, completed_at, timeline? }, created_at, updated_at }`. The timeline includes deployment events, first error/spike, investigation start, subsequent deployments, and an explicit nullable deployment-to-first-error gap.
 
 ### 6. `get_evidence` (`VIEWER`+)
 - Input: `{ incident_id: string (required) }`
@@ -55,12 +55,15 @@ Auth: `Authorization: Bearer <ic_api_key_or_firebase_id_token>`
 
 ### 7. `analyze_rca` (`ENGINEER`+)
 - Input: `{ incident_id: string (required) }`
-- Behavior: Idempotent contradiction detection, deterministic weighted confidence scoring, observed/inferred/uncertainty separation, and safety-validated remediation proposals.
+- Behavior: Idempotent contradiction detection, deterministic weighted confidence scoring, evidence-linked primary/alternative hypotheses, explicit `ruled_out_hypotheses`, deployment-to-error timeline, observed/inferred/uncertainty separation, and safety-validated remediation proposals.
+- Hypothesis fields include `id`, `title`, `explanation`, finding-derived `confidence`, `confidence_reasoning`, valid `supporting_evidence_ids` and `contradicting_evidence_ids`, `relevant_git_commit_shas`, `relevant_deployment_ids`, `relevant_time_window`, and an `assessment`. Confidence is a candidate-support score and does not prove causation. When no causal finding has valid evidence, the primary hypothesis confidence is zero and its assessment is `INSUFFICIENT_EVIDENCE`.
+- `ruled_out_hypotheses` stays empty unless evidence is sufficient to classify a candidate as disproven or unlikely. `hypothesis_assessment_note` explains when no hypothesis was ruled out.
+- Timeline timestamps normalize to UTC. `deployment_to_first_error_gap_seconds` is `null` and its display value says unavailable when a completion time or first error is missing; it is not reported as a zero gap.
 - Output: `{ rca, remediation_proposals, approvals }`.
 
 ### 8. `get_remediation` (`VIEWER`+)
 - Input: `{ incident_id: string (required) }`
-- Output: `{ proposals: RemediationProposal[], total: number }`.
+- Output: `{ proposals: RemediationProposal[], total: number }`. Each proposal includes `idempotency_key`, `reversibility`, `snapshot_requirements`, `strategy_assessment` (severity, suspected cause, deployment history, known-good state, compatibility, migration, and action impact), `preconditions`, `verification`, `required_approval_level`, and existing commands, evidence IDs, risk and approval status. Preconditions are operator review guidance; the application does not automatically evaluate them. Snapshot state for change proposals is currently `UNAVAILABLE`; the product does not create snapshots or have a remediation executor. Every proposal requires human approval.
 
 ### 9. `approve_remediation` (`ENGINEER`+)
 - Input: `{ remediation_id: string (required), reason?: string (max 500) }`
@@ -87,3 +90,53 @@ Auth: `Authorization: Bearer <ic_api_key_or_firebase_id_token>`
 | `-32000` | `200` | Unexpected server execution error |
 
 RBAC denials (`-32001`) and argument validation errors (`-32602`) never increment monthly `tool_calls` usage.
+
+## Synthetic schema walkthrough
+
+Given a synthetic log with deployment completion at `2026-12-30T14:02:10Z` and first error at `2026-12-30T14:04:32Z`, the timeline reports a 142-second gap (`2 minutes 22 seconds`). An attached commit record and error finding can create separate evidence-linked hypotheses; their confidence comes from their linked agent findings. Without evidence that disproves a candidate, `ruled_out_hypotheses` is `[]` and the note says none were ruled out. A remediation may show `UNKNOWN` reversibility, snapshots `UNAVAILABLE`, strategy `INVESTIGATE` because the commit or deployment context is unverified, and manual verification guidance. Every proposal still requires human approval, and `execution_enabled` remains `false`.
+
+The following is a **schema illustration only**; angle-bracket values are placeholders, not evidence records or real commit/deployment identifiers:
+
+```json
+{
+  "primary_hypothesis": {
+    "id": "<hypothesis-id>",
+    "title": "Database connection-pool exhaustion",
+    "confidence": 0.62,
+    "confidence_reasoning": "Uses the linked deterministic log_triage finding confidence; no causal multiplier is applied.",
+    "supporting_evidence_ids": ["<evidence-id-log>", "<evidence-id-stack>"],
+    "contradicting_evidence_ids": [],
+    "relevant_git_commit_shas": [],
+    "relevant_deployment_ids": [],
+    "relevant_time_window": { "start": "2026-12-30T14:02:10.000Z", "end": "2026-12-30T14:04:32.000Z" },
+    "assessment": "SUPPORTED_CANDIDATE"
+  },
+  "alternative_hypotheses": [
+    {
+      "id": "<alternative-hypothesis-id>",
+      "title": "Candidate deployment-related change",
+      "confidence": 0.55,
+      "supporting_evidence_ids": ["<evidence-id-synthetic-commit>"],
+      "assessment": "SUPPORTED_CANDIDATE"
+    }
+  ],
+  "ruled_out_hypotheses": [],
+  "hypothesis_assessment_note": "No hypothesis was ruled out because evidence does not disprove the remaining candidates.",
+  "timeline": {
+    "first_error_at": "2026-12-30T14:04:32.000Z",
+    "deployment_to_first_error_gap_seconds": 142,
+    "deployment_to_first_error_gap_display": "2 minutes 22 seconds"
+  },
+  "remediation_proposal": {
+    "reversibility": "UNKNOWN",
+    "snapshot_requirements": [{ "type": "Current Git revision", "required": true, "status": "UNAVAILABLE", "reference": null }],
+    "strategy_assessment": { "preferred": "INVESTIGATE", "rationale": "No verified known-good revision is available." },
+    "preconditions": ["Verify repository and deployment context manually."],
+    "commands": [],
+    "verification": { "commands": [], "expected_result": "Gather verified context before selecting a change." },
+    "required_approval_level": "ENGINEER",
+    "requires_approval": true,
+    "execution_enabled": false
+  }
+}
+```

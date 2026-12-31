@@ -4,6 +4,10 @@
 - Incident Commander **never** executes shell commands or modifies production infrastructure.
 - Every remediation proposal is validated against a strict binary/subcommand allowlist (`kubectl`, `git`, `systemctl`; `curl` and shell chaining operators blocked) and database rows enforce `CHECK (execution_enabled = FALSE)`.
 - Approvals always return `"execution_enabled": false`.
+- Remediation proposals are organization-scoped and deduplicated by a persisted idempotency key guarded by a PostgreSQL unique index. This protects proposal creation/retries; there is no remediation execution workflow.
+- Every proposal, including `REVERSIBLE` proposals, requires human approval. Storage and PostgreSQL constraints enforce this rule. The database also constrains `execution_enabled` to false. Approval tokens remain actor-bound and single-use.
+- Preconditions are operator review guidance displayed with a proposal. They are not automatically evaluated by the application.
+- Snapshot requirements are metadata only. They are shown as unavailable until a verified snapshot reference is provided; Incident Commander does not perform database backup or resource snapshot operations.
 
 ## Actor-Bound Single-Use Approval Tokens
 - `approve_remediation` issues an HMAC-SHA256-signed token bound to `orgId`, `incidentId`, `remediationId`, `actorUid`, and a 15-minute expiry (`jti`).

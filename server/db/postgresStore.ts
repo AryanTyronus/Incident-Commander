@@ -152,6 +152,38 @@ function mapFinding(r: Record<string, unknown>): FindingRecord {
 }
 
 function mapRemediation(r: Record<string, unknown>): RemediationProposal {
+  const rawStrategy = r.strategy_assessment && typeof r.strategy_assessment === 'object'
+    ? r.strategy_assessment as Record<string, unknown>
+    : {};
+  const rawVerification = r.verification && typeof r.verification === 'object'
+    ? r.verification as Record<string, unknown>
+    : {};
+  const strategyAssessment: RemediationProposal['strategy_assessment'] =
+    typeof rawStrategy.preferred === 'string' && typeof rawStrategy.rationale === 'string'
+      ? rawStrategy as unknown as RemediationProposal['strategy_assessment']
+      : {
+          preferred: 'INVESTIGATE',
+          rationale: 'Legacy proposal has no recorded contextual strategy assessment.',
+          incident_severity: 'UNKNOWN',
+          severity_consideration: 'Severity context was not recorded when this proposal was created.',
+          suspected_cause: 'Unavailable',
+          deployment_history_available: false,
+          known_good_previous_state_available: false,
+          compatibility_risk: 'UNKNOWN: legacy proposal has no compatibility assessment.',
+          database_migration_impact: 'UNKNOWN: legacy proposal has no migration assessment.',
+          rollback_impact: 'Unavailable for legacy proposal.',
+          roll_forward_impact: 'Unavailable for legacy proposal.',
+          rollback_considerations: [],
+          roll_forward_considerations: [],
+        };
+  const verification: RemediationProposal['verification'] =
+    Array.isArray(rawVerification.commands) && typeof rawVerification.expected_result === 'string'
+      ? rawVerification as unknown as RemediationProposal['verification']
+      : {
+          commands: [],
+          expected_result: 'No verification guidance was recorded for this legacy proposal.',
+          unavailable_context: ['Verify service-specific health and deployment state manually.'],
+        };
   return {
     id: String(r.id),
     org_id: String(r.org_id),
@@ -167,10 +199,21 @@ function mapRemediation(r: Record<string, unknown>): RemediationProposal {
     expected_effect: String(r.expected_effect),
     risks: Array.isArray(r.risks) ? r.risks.map(String) : [],
     prerequisites: Array.isArray(r.prerequisites) ? r.prerequisites.map(String) : [],
+    preconditions: Array.isArray(r.preconditions) ? r.preconditions.map(String) : [],
     commands: Array.isArray(r.commands) ? r.commands.map(String) : [],
     patch_summary: String(r.patch_summary ?? ''),
     evidence_ids: Array.isArray(r.evidence_ids) ? r.evidence_ids.map(String) : [],
     requires_approval: Boolean(r.requires_approval),
+    idempotency_key: String(r.idempotency_key ?? `legacy_${String(r.id)}`),
+    reversibility: String(r.reversibility_class ?? 'UNKNOWN') as RemediationProposal['reversibility'],
+    snapshot_requirements: Array.isArray(r.snapshot_requirements) && r.snapshot_requirements.length > 0
+      ? r.snapshot_requirements as RemediationProposal['snapshot_requirements']
+      : String(r.type) === 'INVESTIGATION'
+        ? [{ type: 'No change snapshot required', required: false, status: 'NOT_REQUIRED', reference: null }]
+        : [{ type: 'Current repository and deployment state', required: true, status: 'UNAVAILABLE', reference: null }],
+    strategy_assessment: strategyAssessment,
+    verification,
+    required_approval_level: String(r.required_approval_level ?? 'ENGINEER') as RemediationProposal['required_approval_level'],
     execution_enabled: false,
     status: String(r.status) as RemediationStatus,
     created_at: toIso(r.created_at),
@@ -192,6 +235,64 @@ function mapApproval(r: Record<string, unknown>): ApprovalRecord {
     decided_at: toIsoOrNull(r.decided_at),
     created_at: toIso(r.created_at),
   };
+}
+
+function mapRcaReport(value: unknown): RootCauseAnalysis {
+  const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const mapHypothesis = (value: unknown): RootCauseAnalysis['primary_hypothesis'] => {
+    const hypothesis = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+    const support = Array.isArray(hypothesis.supporting_evidence_ids) ? hypothesis.supporting_evidence_ids.map(String) : [];
+    const contradiction = Array.isArray(hypothesis.contradicting_evidence_ids) ? hypothesis.contradicting_evidence_ids.map(String) : [];
+    const timeWindow = hypothesis.relevant_time_window && typeof hypothesis.relevant_time_window === 'object'
+      ? hypothesis.relevant_time_window as Record<string, unknown>
+      : {};
+    return {
+      ...hypothesis,
+      id: String(hypothesis.id ?? 'legacy-hypothesis'),
+      title: String(hypothesis.title ?? 'Legacy hypothesis'),
+      explanation: String(hypothesis.explanation ?? ''),
+      confidence: Number(hypothesis.confidence ?? 0),
+      confidence_reasoning: String(hypothesis.confidence_reasoning ?? 'Confidence reasoning was not recorded in this legacy RCA.'),
+      supporting_evidence_ids: support,
+      contradicting_evidence_ids: contradiction,
+      contributing_factors: Array.isArray(hypothesis.contributing_factors) ? hypothesis.contributing_factors.map(String) : [],
+      relevant_git_commit_shas: Array.isArray(hypothesis.relevant_git_commit_shas) ? hypothesis.relevant_git_commit_shas.map(String) : [],
+      relevant_deployment_ids: Array.isArray(hypothesis.relevant_deployment_ids) ? hypothesis.relevant_deployment_ids.map(String) : [],
+      relevant_time_window: {
+        start: typeof timeWindow.start === 'string' ? timeWindow.start : null,
+        end: typeof timeWindow.end === 'string' ? timeWindow.end : null,
+      },
+      assessment: hypothesis.assessment === 'SUPPORTED_CANDIDATE' || hypothesis.assessment === 'INSUFFICIENT_EVIDENCE'
+        ? hypothesis.assessment
+        : support.length > 0 ? 'SUPPORTED_CANDIDATE' : 'INSUFFICIENT_EVIDENCE',
+      created_at: String(hypothesis.created_at ?? raw.created_at ?? ''),
+    } as RootCauseAnalysis['primary_hypothesis'];
+  };
+  const timeline = raw.timeline && typeof raw.timeline === 'object' ? raw.timeline as Record<string, unknown> : {};
+  const deployments = Array.isArray(timeline.deployments) ? timeline.deployments : [];
+  const firstErrorIds = Array.isArray(timeline.first_error_evidence_ids) ? timeline.first_error_evidence_ids.map(String) : [];
+  const subsequent = Array.isArray(timeline.relevant_subsequent_deployments) ? timeline.relevant_subsequent_deployments : [];
+  return {
+    ...raw,
+    id: String(raw.id ?? 'legacy-rca'),
+    org_id: String(raw.org_id ?? ''),
+    incident_id: String(raw.incident_id ?? ''),
+    primary_hypothesis: mapHypothesis(raw.primary_hypothesis),
+    alternative_hypotheses: Array.isArray(raw.alternative_hypotheses) ? raw.alternative_hypotheses.map(mapHypothesis) : [],
+    ruled_out_hypotheses: Array.isArray(raw.ruled_out_hypotheses) ? raw.ruled_out_hypotheses as RootCauseAnalysis['ruled_out_hypotheses'] : [],
+    hypothesis_assessment_note: String(raw.hypothesis_assessment_note ?? 'This legacy RCA did not record a ruled-out hypothesis assessment.'),
+    narrative_summary: String(raw.narrative_summary ?? ''),
+    timeline: {
+      deployments: deployments as RootCauseAnalysis['timeline']['deployments'],
+      first_error_at: typeof timeline.first_error_at === 'string' ? timeline.first_error_at : null,
+      first_error_evidence_ids: firstErrorIds,
+      first_error_spike_at: typeof timeline.first_error_spike_at === 'string' ? timeline.first_error_spike_at : null,
+      investigation_started_at: typeof timeline.investigation_started_at === 'string' ? timeline.investigation_started_at : null,
+      relevant_subsequent_deployments: subsequent as RootCauseAnalysis['timeline']['deployments'],
+      deployment_to_first_error_gap_seconds: typeof timeline.deployment_to_first_error_gap_seconds === 'number' ? timeline.deployment_to_first_error_gap_seconds : null,
+      deployment_to_first_error_gap_display: String(timeline.deployment_to_first_error_gap_display ?? 'Unavailable (legacy RCA has no deployment timeline).'),
+    },
+  } as RootCauseAnalysis;
 }
 
 function mapApprovalToken(r: Record<string, unknown>): ApprovalTokenRecord {
@@ -234,10 +335,16 @@ function mapEvent(r: Record<string, unknown>): IncidentEventRecord {
 export class PostgresStore implements IncidentRepository {
   readonly mode = 'postgres' as const;
   readonly pool: Pool;
+  readonly analysisLockPool: Pool;
   private readonly subscribers = new Map<string, Set<EventListener>>();
 
-  constructor(pool?: Pool) {
+  constructor(pool?: Pool, analysisLockPool?: Pool) {
     this.pool = pool ?? buildPgPool();
+    // Keep session-level advisory locks off the query pool. A held lock must
+    // not consume a connection needed by the locked operation itself.
+    this.analysisLockPool = analysisLockPool ?? (pool
+      ? pool
+      : buildPgPool(Number(process.env.PG_ANALYSIS_LOCK_POOL_MAX || 15)));
   }
 
   async init(): Promise<void> {
@@ -256,7 +363,40 @@ export class PostgresStore implements IncidentRepository {
 
   async close(): Promise<void> {
     this.subscribers.clear();
-    await this.pool.end();
+    if (this.analysisLockPool === this.pool) {
+      await this.pool.end();
+      return;
+    }
+    await Promise.all([this.pool.end(), this.analysisLockPool.end()]);
+  }
+
+  async runWithIncidentAnalysisLock<T>(orgId: string, incidentId: string, operation: () => Promise<T>): Promise<T> {
+    const client = await this.analysisLockPool.connect();
+    const lockKey = JSON.stringify([orgId, incidentId]);
+    let acquired = false;
+    try {
+      await client.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [lockKey]);
+      acquired = true;
+      return await operation();
+    } finally {
+      if (!acquired) {
+        // The server may have acquired the lock even if the response was lost.
+        // Destroying this session guarantees PostgreSQL releases that lock.
+        client.release(true);
+      } else {
+        try {
+          const result = await client.query(
+            'SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked',
+            [lockKey],
+          );
+          if (result.rows[0]?.unlocked !== true) throw new Error('Incident analysis advisory lock was not held at release.');
+        } catch (error) {
+          client.release(true);
+          throw error;
+        }
+        client.release();
+      }
+    }
   }
 
   private async withTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -1298,7 +1438,7 @@ export class PostgresStore implements IncidentRepository {
       [rca.id, rca.org_id, rca.incident_id, JSON.stringify(rca), rca.confidence, rca.confidence_band],
     );
     if (insertRes.rows[0]) {
-      return insertRes.rows[0].report as RootCauseAnalysis;
+      return mapRcaReport(insertRes.rows[0].report);
     }
     const existing = await this.getRCA(rca.incident_id, rca.org_id);
     return existing ?? rca;
@@ -1309,7 +1449,7 @@ export class PostgresStore implements IncidentRepository {
       `SELECT report FROM rca_reports WHERE incident_id = $1 AND org_id = $2`,
       [incidentId, orgId],
     );
-    return rows[0] ? (rows[0].report as RootCauseAnalysis) : null;
+    return rows[0] ? mapRcaReport(rows[0].report) : null;
   }
 
   async listAllOrgRCAs(orgId: string): Promise<RootCauseAnalysis[]> {
@@ -1317,16 +1457,21 @@ export class PostgresStore implements IncidentRepository {
       `SELECT report FROM rca_reports WHERE org_id = $1 ORDER BY created_at DESC`,
       [orgId],
     );
-    return rows.map((r) => r.report as RootCauseAnalysis);
+    return rows.map((r) => mapRcaReport(r.report));
   }
 
   async addRemediation(proposal: RemediationProposal): Promise<RemediationProposal> {
+    if (proposal.execution_enabled) throw new Error('Remediation execution is disabled by design.');
+    if (!proposal.requires_approval) throw new Error('Every remediation proposal requires human approval.');
     const { rows } = await this.pool.query(
       `INSERT INTO remediation_proposals (
          id, org_id, incident_id, rca_id, type, risk_level, safety_status, safety_reasons,
          title, description, rationale, expected_effect, risks, prerequisites, commands,
-         patch_summary, evidence_ids, requires_approval, execution_enabled, status
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17::jsonb,$18,FALSE,$19)
+         patch_summary, evidence_ids, requires_approval, execution_enabled, status,
+         idempotency_key, reversibility_class, snapshot_requirements, strategy_assessment,
+         verification, required_approval_level, preconditions
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17::jsonb,$18,FALSE,$19,$20,$21,$22::jsonb,$23::jsonb,$24::jsonb,$25,$26::jsonb)
+       ON CONFLICT (org_id, idempotency_key) DO NOTHING
        RETURNING *`,
       [
         proposal.id,
@@ -1348,9 +1493,22 @@ export class PostgresStore implements IncidentRepository {
         JSON.stringify(proposal.evidence_ids),
         proposal.requires_approval,
         proposal.status,
+        proposal.idempotency_key,
+        proposal.reversibility,
+        JSON.stringify(proposal.snapshot_requirements),
+        JSON.stringify(proposal.strategy_assessment),
+        JSON.stringify(proposal.verification),
+        proposal.required_approval_level,
+        JSON.stringify(proposal.preconditions),
       ],
     );
-    return mapRemediation(rows[0] as Record<string, unknown>);
+    if (rows[0]) return mapRemediation(rows[0] as Record<string, unknown>);
+    const existing = await this.pool.query(
+      'SELECT * FROM remediation_proposals WHERE org_id = $1 AND idempotency_key = $2',
+      [proposal.org_id, proposal.idempotency_key],
+    );
+    if (!existing.rows[0]) throw new Error('Idempotent remediation insert conflicted without an existing proposal.');
+    return mapRemediation(existing.rows[0] as Record<string, unknown>);
   }
 
   async listRemediations(incidentId: string, orgId: string): Promise<RemediationProposal[]> {
@@ -1385,17 +1543,18 @@ export class PostgresStore implements IncidentRepository {
   }
 
   async saveApproval(approval: ApprovalRecord): Promise<ApprovalRecord> {
+    const proposal = await this.pool.query(
+      'SELECT requires_approval FROM remediation_proposals WHERE id = $1 AND org_id = $2',
+      [approval.remediation_id, approval.org_id],
+    );
+    if (!proposal.rows[0]) throw new Error('Approval proposal not found in organization.');
+    if (proposal.rows[0].requires_approval !== true) {
+      throw new Error('Approval cannot be recorded for a proposal without an approval requirement.');
+    }
     const { rows } = await this.pool.query(
       `INSERT INTO approvals (id, org_id, remediation_id, incident_id, status, approved_by, approved_by_uid, decision_reason, approval_token_id, approval_token_expires_at, decided_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       ON CONFLICT (remediation_id) DO UPDATE SET
-         status = EXCLUDED.status,
-         approved_by = EXCLUDED.approved_by,
-         approved_by_uid = EXCLUDED.approved_by_uid,
-         decision_reason = EXCLUDED.decision_reason,
-         approval_token_id = EXCLUDED.approval_token_id,
-         approval_token_expires_at = EXCLUDED.approval_token_expires_at,
-         decided_at = EXCLUDED.decided_at
+       ON CONFLICT (remediation_id) DO NOTHING
        RETURNING *`,
       [
         approval.id,
@@ -1411,7 +1570,13 @@ export class PostgresStore implements IncidentRepository {
         approval.decided_at,
       ],
     );
-    return mapApproval(rows[0] as Record<string, unknown>);
+    if (rows[0]) return mapApproval(rows[0] as Record<string, unknown>);
+    const existing = await this.pool.query(
+      'SELECT * FROM approvals WHERE remediation_id = $1 AND org_id = $2',
+      [approval.remediation_id, approval.org_id],
+    );
+    if (!existing.rows[0]) throw new Error('Idempotent approval insert conflicted without an existing approval.');
+    return mapApproval(existing.rows[0] as Record<string, unknown>);
   }
 
   async getApprovalByRemediation(remediationId: string, orgId: string): Promise<ApprovalRecord | null> {
@@ -1443,6 +1608,9 @@ export class PostgresStore implements IncidentRepository {
       );
       if (!propRes.rows[0] || !appRes.rows[0]) {
         return { ok: false as const, status: 404, reason: 'Approval not found.' };
+      }
+      if (propRes.rows[0].requires_approval !== true) {
+        return { ok: false as const, status: 403, reason: 'This proposal does not require approval.' };
       }
       if (params.status === 'APPROVED' && propRes.rows[0].safety_status === 'BLOCKED') {
         return { ok: false as const, status: 403, reason: 'Blocked remediation proposals cannot be approved.' };

@@ -111,9 +111,9 @@ Most AI incident tools wrap a generic chat prompt around pasted logs and let an 
 - **Evidence-first provenance:** Every finding and hypothesis links back to immutable evidence records (`LOG`, `STACK_TRACE`, `GIT_COMMIT`, `GIT_DIFF`, `RUNBOOK`, `POSTMORTEM`) with explicit IDs.
 - **Traceable investigation schema:** RCA hypotheses carry only linked evidence IDs, deterministic finding-based confidence reasoning, commit/deployment context, and explicit uncertainty. Ruled-out hypotheses are separate and remain empty until evidence is sufficient. UTC deployment-to-first-error timelines distinguish missing timestamps from zero gaps.
 - **Explicit uncertainty:** Conflicting timestamps, commits occurring after error onset, and agent confidence disagreements actively reduce the confidence score and surface in the RCA report.
-- **Idempotent RCA synthesis:** Re-running `POST /api/incidents/:incidentId/analyze` returns the existing analysis and preserves prior remediation approval decisions without creating duplicates.
-- **Safety-gated human approval:** Every proposed remediation command passes a structured binary/subcommand allowlist before review. Approving a decision issues an HMAC-signed single-use token—**no production command is ever auto-executed.**
-- **Remediation review context:** Proposals include reversibility classification, snapshot requirements and availability, rollback-versus-roll-forward reasoning, verification guidance, approval requirements, and organization-scoped idempotency keys. Unknown reversibility requires human approval; execution remains disabled.
+- **Idempotent RCA synthesis:** Re-running `POST /api/incidents/:incidentId/analyze` reuses the persisted RCA proposal set and preserves prior approval decisions. PostgreSQL advisory locks serialize analysis for the same organization and incident across server processes; unrelated incidents use independent locks. Unique idempotency keys provide an additional storage guard.
+- **Safety-gated human approval:** Every remediation proposal requires human approval, and every proposed command passes a structured binary/subcommand allowlist before review. Approving a decision issues an HMAC-signed single-use token—**no production command is ever auto-executed.**
+- **Remediation review context:** Proposals include reversibility classification, snapshot requirements and availability, rollback-versus-roll-forward reasoning, verification guidance, mandatory approval, and organization-scoped idempotency keys. Execution remains disabled.
 - **One engine, two channels:** Operate through the multi-tenant React SaaS workspace *or* invoke the exact same authenticated investigation pipeline from Claude Code, OpenAI Codex, and Cursor via `POST /api/mcp`.
 
 ---
@@ -751,7 +751,7 @@ Licensed under the [MIT License](LICENSE) — Copyright © 2026 Aryan Das.
 ## Production Remediation Architecture & Operations
 
 ### Persistence & Readiness Gate
-- **PostgreSQL 16 + Redis 7 (`docker-compose.yml`):** Relational schema migrations `001`–`004`, transactional `FOR UPDATE` state transitions, unique-index evidence/finding/remediation idempotency, approval gates for unknown or irreversible actions, `CHECK (execution_enabled = FALSE)`, and AES-256-GCM secret encryption (`server/db/crypto.ts`).
+- **PostgreSQL 16 + Redis 7 (`docker-compose.yml`):** Relational schema migrations `001`–`005`, transactional `FOR UPDATE` state transitions, per-incident cross-process analysis advisory locks, unique-index evidence/finding/remediation idempotency, mandatory human approval for every remediation proposal, `CHECK (execution_enabled = FALSE)`, and AES-256-GCM secret encryption (`server/db/crypto.ts`).
 - **Fail-closed production readiness (`/ready`):** When `NODE_ENV=production` or `STORAGE_MODE=postgres`, `/ready` returns HTTP `503` if PostgreSQL, Redis, or required signing/encryption secrets are missing. In local development/test mode without `DATABASE_URL`, the server transparently runs on bounded in-memory stores.
 - **Database backup & recovery:** Schedule `pg_dump` backups for PostgreSQL and run all versioned `db/migrations/*.sql` files via `runMigrations()` on deploy. Run periodic retention cleanup via `server/db/retention.ts`.
 

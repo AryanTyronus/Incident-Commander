@@ -145,6 +145,7 @@ export interface IncidentRepository {
   ): Promise<InvestigationJobRecord | null>;
 
   // RCA, Remediations, Approvals, Tokens
+  runWithIncidentAnalysisLock<T>(orgId: string, incidentId: string, operation: () => Promise<T>): Promise<T>;
   saveRCA(rca: RootCauseAnalysis): Promise<RootCauseAnalysis>;
   getRCA(incidentId: string, orgId: string): Promise<RootCauseAnalysis | null>;
   listAllOrgRCAs(orgId: string): Promise<RootCauseAnalysis[]>;
@@ -418,6 +419,12 @@ export class MemoryRepository implements IncidentRepository {
     return this.mem.saveRCA(rca);
   }
 
+  async runWithIncidentAnalysisLock<T>(_orgId: string, _incidentId: string, operation: () => Promise<T>): Promise<T> {
+    // Memory mode has one process and analyzeIncident coalesces same-process
+    // calls. PostgreSQL provides the cross-process lock in production.
+    return operation();
+  }
+
   async getRCA(incidentId: string, orgId: string) {
     return this.mem.getRCA(incidentId, orgId) ?? null;
   }
@@ -469,6 +476,9 @@ export class MemoryRepository implements IncidentRepository {
     const approval = this.mem.getApprovalByRemediation(params.remediationId, params.orgId);
     if (!proposal || !approval) {
       return { ok: false as const, status: 404, reason: 'Approval not found.' };
+    }
+    if (!proposal.requires_approval) {
+      return { ok: false as const, status: 403, reason: 'This proposal does not require approval.' };
     }
     if (params.status === 'APPROVED' && proposal.safety_status === 'BLOCKED') {
       return { ok: false as const, status: 403, reason: 'Blocked remediation proposals cannot be approved.' };

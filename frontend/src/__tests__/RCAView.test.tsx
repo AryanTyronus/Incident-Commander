@@ -46,4 +46,12 @@ describe('RCAView', () => {
     expect(screen.getByText('Uncertainties')).toBeInTheDocument();
     expect(screen.getByText(/No direct test coverage/)).toBeInTheDocument();
   });
+
+  it('renders an older persisted RCA without feedback fields', () => {
+    const legacyRca = { ...rcaData };
+    delete legacyRca.narrative_summary;
+    expect(() => render(<RCAView rca={legacyRca} />)).not.toThrow();
+    expect(screen.getByText('Root Cause Analysis')).toBeInTheDocument();
+    expect(screen.getByText(/Validation boundary condition changed/)).toBeInTheDocument();
+  });
 });

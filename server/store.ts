@@ -661,6 +661,12 @@ export class MultiTenantStore {
   }
 
   addRemediation(proposal: RemediationProposal): RemediationProposal {
+    if (proposal.execution_enabled) throw new Error('Remediation execution is disabled by design.');
+    if (!proposal.requires_approval) throw new Error('Every remediation proposal requires human approval.');
+    const existing = Array.from(this.remediationsById.values()).find(
+      (item) => item.org_id === proposal.org_id && item.idempotency_key === proposal.idempotency_key,
+    );
+    if (existing) return existing;
     const list = this.remediationsByIncident.get(proposal.incident_id) ?? [];
     list.push(proposal);
     this.remediationsByIncident.set(proposal.incident_id, list);
@@ -685,6 +691,11 @@ export class MultiTenantStore {
   }
 
   saveApproval(approval: ApprovalRecord): ApprovalRecord {
+    const proposal = this.remediationsById.get(approval.remediation_id);
+    if (!proposal || proposal.org_id !== approval.org_id) throw new Error('Approval proposal not found in organization.');
+    if (!proposal.requires_approval) throw new Error('Approval cannot be recorded for a proposal without an approval requirement.');
+    const existing = this.approvalsByRemediation.get(approval.remediation_id);
+    if (existing) return existing;
     this.approvalsByRemediation.set(approval.remediation_id, approval);
     return approval;
   }

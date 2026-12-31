@@ -398,6 +398,27 @@ export interface InvestigationState {
   errors: string[];
   started_at: string | null;
   completed_at: string | null;
+  timeline?: InvestigationTimeline;
+}
+
+export interface DeploymentTimelineEntry {
+  deployment_id: string | null;
+  version: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  evidence_ids: string[];
+  subsequent_to_first_error: boolean;
+}
+
+export interface InvestigationTimeline {
+  deployments: DeploymentTimelineEntry[];
+  first_error_at: string | null;
+  first_error_evidence_ids: string[];
+  first_error_spike_at: string | null;
+  investigation_started_at: string | null;
+  relevant_subsequent_deployments: DeploymentTimelineEntry[];
+  deployment_to_first_error_gap_seconds: number | null;
+  deployment_to_first_error_gap_display: string;
 }
 
 export interface InvestigationRecord {
@@ -429,10 +450,25 @@ export interface RootCauseHypothesis {
   title: string;
   explanation: string;
   confidence: number;
+  confidence_reasoning: string;
   supporting_evidence_ids: string[];
   contradicting_evidence_ids: string[];
   contributing_factors: string[];
+  relevant_git_commit_shas: string[];
+  relevant_deployment_ids: string[];
+  relevant_time_window: { start: string | null; end: string | null };
+  assessment: 'SUPPORTED_CANDIDATE' | 'INSUFFICIENT_EVIDENCE';
   created_at: string;
+}
+
+export interface RuledOutHypothesis {
+  id: string;
+  description: string;
+  evidence_evaluated_ids: string[];
+  reason_for_exclusion: string;
+  contradicting_evidence_ids: string[];
+  exclusion_confidence: number | null;
+  assessment: 'DISPROVEN' | 'UNLIKELY';
 }
 
 export interface ConfidenceBreakdown {
@@ -450,6 +486,10 @@ export interface RootCauseAnalysis {
   incident_id: string;
   primary_hypothesis: RootCauseHypothesis;
   alternative_hypotheses: RootCauseHypothesis[];
+  ruled_out_hypotheses: RuledOutHypothesis[];
+  hypothesis_assessment_note: string;
+  narrative_summary: string;
+  timeline: InvestigationTimeline;
   confidence: number;
   confidence_band: string;
   confidence_breakdown: ConfidenceBreakdown;
@@ -477,7 +517,37 @@ export interface RemediationProposal {
   expected_effect: string;
   risks: string[];
   prerequisites: string[];
+  preconditions: string[];
   commands: string[];
+  idempotency_key: string;
+  reversibility: 'REVERSIBLE' | 'IRREVERSIBLE' | 'UNKNOWN';
+  snapshot_requirements: Array<{
+    type: string;
+    required: boolean;
+    status: 'AVAILABLE' | 'UNAVAILABLE' | 'NOT_REQUIRED';
+    reference: string | null;
+  }>;
+  strategy_assessment: {
+    preferred: 'ROLLBACK' | 'ROLL_FORWARD' | 'INVESTIGATE';
+    rationale: string;
+    incident_severity: string;
+    severity_consideration: string;
+    suspected_cause: string;
+    deployment_history_available: boolean;
+    known_good_previous_state_available: boolean;
+    compatibility_risk: string;
+    database_migration_impact: string;
+    rollback_impact: string;
+    roll_forward_impact: string;
+    rollback_considerations: string[];
+    roll_forward_considerations: string[];
+  };
+  verification: {
+    commands: string[];
+    expected_result: string;
+    unavailable_context: string[];
+  };
+  required_approval_level: 'ENGINEER' | 'ADMIN' | 'OWNER';
   patch_summary: string;
   evidence_ids: string[];
   requires_approval: boolean;

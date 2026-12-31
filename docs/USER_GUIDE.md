@@ -268,6 +268,18 @@ The **Root Cause Analysis** tab explicitly separates three lists so speculation 
 
 > **Example:** If an incident has 10 `PaymentValidationException` errors (`log_triage`), a commit touching `payment/validator.py` 30 minutes *earlier* (`git_forensics`), and a matched runbook (`runbook`), the observed facts cite the exact error count and file path, while the inferred fact notes the commit coincides with the failure window. If a commit instead happened *after* the error burst started, it appears under **Detected contradictions** and **Uncertainties** and deducts `0.15 × 0.15 = 0.0225` from the final confidence score.
 
+### Evidence-linked hypotheses and deployment timeline
+
+Each generated hypothesis has its own ID, confidence, confidence reasoning, supporting and contradicting evidence IDs, valid commit SHAs when present in linked evidence, deployment IDs when provided, and an evidence time window. Hypothesis confidence is taken from its linked deterministic agent finding; missing or non-existent evidence IDs are discarded. This score reports support for a candidate and does not prove causation.
+
+The optional `narrative_summary` is supplemental context only; it cannot change hypothesis confidence, evidence links, contradictions, or the distinction between observed and inferred facts.
+
+`ruled_out_hypotheses` is a separate RCA array. The engine only fills it when it has evidence sufficient to classify a candidate as disproven or unlikely. Otherwise it stays empty and `hypothesis_assessment_note` says that no candidate was ruled out. Insufficient investigation is not treated as disproof.
+
+The RCA timeline reads timestamped deployment start/completion and error lines from `LOG` evidence. It displays the first observed error, fifth error (the engine's error-burst threshold), investigation start, deployments after the first error, and a deployment-to-first-error gap. Times are normalized to UTC. The gap is only computed from a known deployment completion before the first error; missing completion time is shown as unavailable, never as zero. Temporal proximity is evidence of timing only, not causation.
+
+Synthetic example: a log records deployment completion at `14:02:10Z` and the first error at `14:04:32Z`; the timeline reports **2 minutes 22 seconds**. A later deployment is shown separately as subsequent to the first error.
+
 ---
 
 ## Chapter 5 — Remediation & Human Approval
@@ -278,9 +290,15 @@ Open the **Remediation (N)** tab inside `/incidents/:id`, or view all proposals 
 
 `generateProposals` (`server/analysis.ts`) derives proposals directly from the incident's evidence:
 
-- **`ROLLBACK`** (`HIGH` baseline risk) — Generated if any `GIT_COMMIT` or `GIT_DIFF` evidence contains `metadata.commit_hash`. Proposes `git revert --no-edit <commitHash>`.
+- **`ROLLBACK`** (`HIGH` baseline risk) — Generated only when non-synthetic `GIT_COMMIT` or `GIT_DIFF` evidence contains a valid `metadata.commit_hash`. Explicitly synthetic Git evidence never yields an executable-looking revert command.
 - **`PATCH`** (`MEDIUM` baseline risk) — Generated if any `GIT_DIFF` evidence lists `metadata.files_changed`. Produces a `patch_summary` listing affected files (no shell commands).
 - **`INVESTIGATION`** (`LOW` baseline risk) — Fallback proposal when no git candidates or diffs exist, recommending additional evidence gathering.
+
+Every proposal now includes an `idempotency_key` protected by a PostgreSQL unique index per organization. Retrying analysis repairs missing proposal/approval records and reuses the proposal already stored for that key without resetting a prior approval decision. This is proposal creation idempotency; there is no remediation execution workflow in this product.
+
+Every proposal has `reversibility` (`REVERSIBLE`, `IRREVERSIBLE`, or `UNKNOWN`), snapshot requirements, a contextual `strategy_assessment` comparing rollback, roll-forward, or further investigation, verification instructions, preconditions, and a required approval level. The assessment records incident severity, suspected cause, deployment history, known-good state availability, compatibility risk, database migration impact, and rollback/roll-forward impacts. Current rollback and patch proposals are `UNKNOWN`. **Every proposal requires human approval**, and both application storage and PostgreSQL enforce that invariant. Preconditions are operator review guidance displayed with the proposal; the application does not automatically evaluate them. The current engine always reports destructive-action snapshots as `UNAVAILABLE`; it does not create or verify snapshots.
+
+The strategy assessment does not select a universal rollback direction. It considers whether Git evidence is synthetic, whether a deployment ID or diff exists, and whether evidence carries known-good revision or corrective-patch verification annotations. Those annotations are source-provided and are not cross-checked with a live Git or deployment provider. The report calls out missing compatibility, migration, known-good revision, and health-check context. Without verified service context, the system does not invent a service URL or database name. Verification commands are display-only and require human review.
 
 ### Command Allowlist & Safety Restrictions
 
@@ -566,7 +584,7 @@ Every organization has a monthly ledger keyed by `YYYY-MM`:
 
 Follow this end-to-end scenario to operate Incident-Commander confidently from start to finish.
 
-**Scenario:** Ten minutes after deploying `v2.4.1` of `checkout-api`, customers hit a burst of **HTTP 500** errors with `NullPointerException` / `TypeError` failures inside `checkout/pricing.ts`.
+**Synthetic scenario:** Ten minutes after deploying test version `v2.4.1` of `checkout-api`, synthetic requests show a burst of **HTTP 500** errors with `TypeError` failures inside `checkout/pricing.ts`. No production system is contacted, and all evidence is test data.
 
 ### Step 1 — Open Incident-Commander & Sign In
 1. Start the app (`npm run dev`) and open `http://localhost:3000`.
@@ -586,6 +604,7 @@ Enter the following realistic details in the modal:
 - **Description:** `HTTP 500 error rate spiked to 18% on POST /checkout following deployment v2.4.1.`
 - **Initial logs:**
   ```text
+  2026-12-24T10:02:10Z INFO [checkout-api] deployment completed version=2.4.1
   2026-12-24T10:12:01Z ERROR [checkout-api] TypeError: Cannot read properties of undefined (reading 'taxRate')
   2026-12-24T10:12:02Z ERROR [checkout-api] TypeError: Cannot read properties of undefined (reading 'taxRate')
   2026-12-24T10:12:03Z ERROR [checkout-api] TypeError: Cannot read properties of undefined (reading 'taxRate')
@@ -599,7 +618,8 @@ Enter the following realistic details in the modal:
       at calculateTotal (checkout/pricing.ts:48:27)
       at processCheckout (checkout/handler.ts:112:18)
   ```
-- **Suspect commit SHA:** `f4c8d2a9b1e7`
+
+Leave **Suspect commit SHA** blank unless you have a real, verified repository reference. For an isolated Git-forensics demo, attach a Git record using MCP with provenance marked `synthetic: true`; the engine will retain it as test evidence and suppress a rollback command. Do not use a fabricated SHA as if it were present in a real repository.
 
 Click **Create & open**. You land on `/incidents/<id>` with status **`RECEIVED`**.
 
@@ -622,7 +642,7 @@ Watch the **Agent execution graph** and **Live event timeline** on the right:
 ### Step 6 — Review Logs, Git Changes & Findings
 Still on **Investigation & Timeline**, check the **Findings (3)** section:
 - **`log_triage · ERROR_BURST`** — Reports `6 errors detected; 1 error burst(s) detected; 1 stack trace(s) found; Top exceptions: TypeError(6)` with `confidence` `0.56` (`56% conf.`).
-- **`git_forensics · GENERAL` (or `CANDIDATE_CHANGE`)** — Summarizes commit `f4c8d2a9b1e7` analysis and whether files/keywords matched. *(Note: commit correlation is strongest when commit content/metadata includes files or keywords like `deploy`.)*
+- **`git_forensics`** — Reports the evidence it actually received. With no commit evidence, it cannot identify a candidate change. A synthetic commit record is clearly identified as synthetic.
 - **`runbook · RUNBOOK_MATCH`** — Lists matching runbooks such as **Deployment Rollback** (`fixtures/runbooks/deployment-rollback.md`).
 
 ### Step 7 — Examine Evidence & Contradictions
@@ -637,19 +657,15 @@ Look at the top-right corner of the **Primary hypothesis** card (e.g., `61% · M
 - **Negative bars:** `Contradict.` (`0` if timestamps agree) and `Missing` (nonzero only if data is missing).
 
 ### Step 9 — Read the Generated RCA
-Read all three panels below the hypothesis:
+Read the evidence-linked primary and alternative hypotheses, the ruled-out section, and all three fact panels:
 - **Observed facts** — Verified statements directly tied to `log_triage` and `runbook` findings.
-- **Inferred facts** — Causal inferences (e.g., *Recent commit `f4c8d2a9b1e7` coincides with the `checkout-api` failure window*).
+- **Inferred facts** — Correlations such as deployment timing. Temporal proximity does not prove the deployment caused the failure.
 - **Uncertainties** — Any contradictions, missing runbook signatures, or note about deterministic synthesis if Ollama is not configured.
 
 ### Step 10 — Review the Remediation Recommendation
 1. Click the **Remediation** tab.
-2. You will see **`Rollback commit f4c8d2a9`** (`ROLLBACK · RISK: HIGH · PROPOSED`) with the allowlisted command:
-   ```bash
-   git revert --no-edit f4c8d2a9b1e7
-   ```
-   and the safety badge **Validated for review**.
-3. *(If you also attached a `GIT_DIFF` via API, a `PATCH` proposal listing the affected file appears alongside it.)*
+2. With no verified commit, expect an **Investigation** proposal rather than a guessed rollback. Its read-only action is classified `REVERSIBLE`; potential change proposals remain `UNKNOWN` until action-specific evidence supports another classification. The panel shows snapshot availability, strategy reasoning, preconditions, verification guidance, and its required approval level.
+3. If a real, evidence-backed commit or corrective diff is attached, any proposed command is based on that context. Synthetic commit records never produce a rollback command. Snapshot status remains unavailable because this product does not create snapshots.
 
 ### Step 11 — Approve or Reject the Proposed Action
 1. Confirm the signing identity displays your email address.
@@ -660,8 +676,8 @@ Read all three panels below the hypothesis:
    - Open **Organization Settings → Audit Log** (`/settings/org`) to verify the `remediation.approved` audit record was logged with your email and token ID.
 
 ### Step 12 — Verify the Outcome (Outside Incident-Commander)
-1. **Execute manually** in your repository/deployment system (for example, review `git revert --no-edit f4c8d2a9b1e7` in a branch or roll back via your CI/CD pipeline).
-2. Follow the **Verification** checklist from [`fixtures/runbooks/deployment-rollback.md`](../fixtures/runbooks/deployment-rollback.md):
+1. Incident Commander records the human approval decision and does not execute commands. Do not run commands from a synthetic scenario.
+2. For a real incident, an authorized operator should independently verify the repository, deployment, snapshot, and service health context before taking action. Follow the **Verification** checklist from [`fixtures/runbooks/deployment-rollback.md`](../fixtures/runbooks/deployment-rollback.md):
    - Health check returns HTTP `200`
    - Error rate returns to baseline
    - No data corruption

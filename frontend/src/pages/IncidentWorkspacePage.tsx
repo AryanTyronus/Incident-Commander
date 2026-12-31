@@ -92,6 +92,12 @@ function formatDuration(start: string | null, end: string | null): string | null
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(2)}s`;
 }
 
+function formatUtc(value: string | null | undefined): string {
+  if (!value) return 'Unavailable';
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().replace('T', ' ').replace('.000Z', ' UTC')}` : 'Unavailable';
+}
+
 const AGENT_META = [
   { key: 'log_triage', label: 'Log Triage', icon: FileText },
   { key: 'git_forensics', label: 'Git Forensics', icon: GitBranch },
@@ -752,6 +758,53 @@ export default function IncidentWorkspacePage() {
                       <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
                         {rca.primary_hypothesis.explanation}
                       </p>
+                      {rca.narrative_summary && <div className="mt-2 text-xs text-[var(--text-muted)]"><span className="font-medium text-[var(--text-primary)]">Narrative summary</span> · supplemental context; it does not change hypothesis confidence or evidence links.<p className="mt-1 text-[var(--text-secondary)]">{rca.narrative_summary}</p></div>}
+                      <div className="mt-3 space-y-2 text-xs text-[var(--text-muted)]">
+                        <div>Hypothesis confidence: <span className="font-mono text-[var(--text-primary)]">{Math.round(rca.primary_hypothesis.confidence * 100)}%</span> · {rca.primary_hypothesis.assessment ?? 'candidate'}</div>
+                        {rca.primary_hypothesis.confidence_reasoning && <div>{rca.primary_hypothesis.confidence_reasoning}</div>}
+                        <div>Supporting evidence: {rca.primary_hypothesis.supporting_evidence_ids?.length
+                          ? rca.primary_hypothesis.supporting_evidence_ids.map((evidenceId) => <code key={evidenceId} className="mr-1 inline-block">{evidenceId}</code>)
+                          : 'None attached'}</div>
+                        <div>Contradicting evidence: {rca.primary_hypothesis.contradicting_evidence_ids?.length
+                          ? rca.primary_hypothesis.contradicting_evidence_ids.map((evidenceId) => <code key={evidenceId} className="mr-1 inline-block">{evidenceId}</code>)
+                          : 'None identified'}</div>
+                      </div>
+                      {rca.alternative_hypotheses.length > 0 && (
+                        <div className="mt-4 border-t border-[var(--border-muted)] pt-3">
+                          <h3 className="text-xs font-semibold text-[var(--text-primary)]">Alternative hypotheses</h3>
+                          {rca.alternative_hypotheses.map((hypothesis) => (
+                            <div key={hypothesis.id} className="mt-2 rounded-md border border-[var(--border-muted)] p-3">
+                              <div className="text-xs font-medium text-[var(--text-primary)]">{hypothesis.title} · {Math.round(hypothesis.confidence * 100)}%</div>
+                              <p className="mt-1 text-xs text-[var(--text-secondary)]">{hypothesis.explanation}</p>
+                              <div className="mt-1 text-[11px] text-[var(--text-muted)]">Evidence: {hypothesis.supporting_evidence_ids?.length ? hypothesis.supporting_evidence_ids.join(', ') : 'None attached'}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="mt-4 border-t border-[var(--border-muted)] pt-3">
+                        <h3 className="text-xs font-semibold text-[var(--text-primary)]">Ruled-out hypotheses</h3>
+                        {rca.ruled_out_hypotheses?.length ? rca.ruled_out_hypotheses.map((hypothesis) => (
+                          <div key={hypothesis.id} className="mt-2 text-xs text-[var(--text-secondary)]">
+                            <span className="font-medium">{hypothesis.description}</span> — {hypothesis.reason_for_exclusion} Evidence: {hypothesis.evidence_evaluated_ids.join(', ') || 'None'}.
+                          </div>
+                        )) : <p className="mt-1 text-xs text-[var(--text-muted)]">No hypotheses were ruled out. {rca.hypothesis_assessment_note ?? 'Insufficient evidence to exclude a candidate.'}</p>}
+                      </div>
+                      {rca.timeline && (
+                        <div className="mt-4 border-t border-[var(--border-muted)] pt-3">
+                          <h3 className="text-xs font-semibold text-[var(--text-primary)]">Deployment-to-error timeline (UTC)</h3>
+                          <div className="mt-2 grid grid-cols-1 gap-1 text-xs text-[var(--text-secondary)] sm:grid-cols-2">
+                            <div>First error: <span className="font-mono">{formatUtc(rca.timeline.first_error_at)}</span></div>
+                            <div>First error spike: <span className="font-mono">{formatUtc(rca.timeline.first_error_spike_at)}</span></div>
+                            <div>Investigation started: <span className="font-mono">{formatUtc(rca.timeline.investigation_started_at)}</span></div>
+                            <div>Deployment-to-first-error gap: <span className="font-mono">{rca.timeline.deployment_to_first_error_gap_display}</span></div>
+                          </div>
+                          {rca.timeline.deployments.length > 0 ? rca.timeline.deployments.map((deployment, index) => (
+                            <div key={`${deployment.deployment_id ?? deployment.version ?? 'deployment'}-${index}`} className="mt-2 text-xs text-[var(--text-muted)]">
+                              Deployment {deployment.deployment_id ?? deployment.version ?? `#${index + 1}`}: started {formatUtc(deployment.started_at)}; completed {formatUtc(deployment.completed_at)}{deployment.subsequent_to_first_error ? ' · after first observed error' : ''}
+                            </div>
+                          )) : <p className="mt-2 text-xs text-[var(--text-muted)]">No deployment timestamps found in the attached logs.</p>}
+                        </div>
+                      )}
                     </CardBody>
                   </Card>
 
@@ -915,6 +968,33 @@ export default function IncidentWorkspacePage() {
                           {p.description}
                         </p>
 
+                        <div className="grid gap-3 rounded-lg border border-[var(--border-muted)] bg-[var(--bg-secondary)] p-3 text-xs sm:grid-cols-2">
+                          <div><span className="text-[var(--text-muted)]">Reversibility</span><div className="font-medium text-[var(--text-primary)]">{p.reversibility ?? 'UNKNOWN'} · human approval required</div></div>
+                          <div><span className="text-[var(--text-muted)]">Required approval</span><div className="font-medium text-[var(--text-primary)]">{p.required_approval_level ?? 'ENGINEER'}</div></div>
+                          <div className="sm:col-span-2"><span className="text-[var(--text-muted)]">Preferred strategy</span><div className="font-medium text-[var(--text-primary)]">{p.strategy_assessment?.preferred ?? 'Not assessed'} · {p.strategy_assessment?.rationale ?? 'No strategy assessment is available.'}</div></div>
+                          {p.strategy_assessment && <>
+                            <div className="sm:col-span-2 text-[var(--text-secondary)]">Severity {p.strategy_assessment.incident_severity}: {p.strategy_assessment.severity_consideration}<br />Suspected cause: {p.strategy_assessment.suspected_cause}<br />Deployment history: {p.strategy_assessment.deployment_history_available ? 'available in attached evidence' : 'unavailable'} · Known-good previous state: {p.strategy_assessment.known_good_previous_state_available ? 'marked verified in attached evidence' : 'unavailable'}<br />Compatibility: {p.strategy_assessment.compatibility_risk}<br />Database migration impact: {p.strategy_assessment.database_migration_impact}</div>
+                            <div><span className="text-[var(--text-muted)]">Rollback impact</span><p className="mt-1 text-[var(--text-secondary)]">{p.strategy_assessment.rollback_impact}</p></div>
+                            <div><span className="text-[var(--text-muted)]">Roll-forward impact</span><p className="mt-1 text-[var(--text-secondary)]">{p.strategy_assessment.roll_forward_impact}</p></div>
+                            <div><span className="text-[var(--text-muted)]">Rollback considerations</span><ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">{p.strategy_assessment.rollback_considerations.map((item, index) => <li key={index}>{item}</li>)}</ul></div>
+                            <div><span className="text-[var(--text-muted)]">Roll-forward considerations</span><ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">{p.strategy_assessment.roll_forward_considerations.map((item, index) => <li key={index}>{item}</li>)}</ul></div>
+                          </>}
+                        </div>
+                        {p.snapshot_requirements && p.snapshot_requirements.length > 0 && (
+                          <div className="text-xs text-[var(--text-secondary)]">
+                            <div className="mb-1 font-medium text-[var(--text-primary)]">Pre-change snapshots</div>
+                            <ul className="list-disc space-y-1 pl-4">
+                              {p.snapshot_requirements.map((snapshot, index) => <li key={`${snapshot.type}-${index}`}>{snapshot.type}: {snapshot.status}{snapshot.reference ? ` (${snapshot.reference})` : snapshot.status === 'UNAVAILABLE' ? ' — no verified snapshot reference is available' : ''}</li>)}
+                            </ul>
+                          </div>
+                        )}
+                        {p.preconditions && p.preconditions.length > 0 && (
+                          <div className="text-xs text-[var(--text-secondary)]">
+                            <div className="mb-1 font-medium text-[var(--text-primary)]">Preconditions</div>
+                            <ul className="list-disc space-y-1 pl-4">{p.preconditions.map((condition, index) => <li key={index}>{condition}</li>)}</ul>
+                          </div>
+                        )}
+
                         {p.commands.length > 0 && (
                           <CodePanel label="Proposed command(s)" meta="validated against allowlist">
                             <pre
@@ -926,6 +1006,17 @@ export default function IncidentWorkspacePage() {
                               {p.commands.join('\n')}
                             </pre>
                           </CodePanel>
+                        )}
+                        {p.verification && (
+                          <div className="space-y-2 text-xs">
+                            {p.verification.commands.length > 0 && (
+                              <CodePanel label="Verification command(s)" meta="review and run manually">
+                                <pre className="p-3.5 text-xs font-mono text-[var(--text-primary)] leading-relaxed overflow-x-auto">{p.verification.commands.join('\n')}</pre>
+                              </CodePanel>
+                            )}
+                            <div className="text-[var(--text-secondary)]"><span className="font-medium text-[var(--text-primary)]">Expected result:</span> {p.verification.expected_result}</div>
+                            {p.verification.unavailable_context.length > 0 && <div className="text-[var(--text-muted)]">Context unavailable: {p.verification.unavailable_context.join(' ')}</div>}
+                          </div>
                         )}
 
                         {p.patch_summary && (

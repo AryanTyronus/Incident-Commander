@@ -2,12 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Pool } from 'pg';
 
-export function buildPgPool(): Pool {
+export function buildPgPool(maxOverride?: number): Pool {
   const url = process.env.DATABASE_URL?.trim();
+  const max = maxOverride ?? Number(process.env.PG_POOL_MAX || 15);
   if (url) {
     return new Pool({
       connectionString: url,
-      max: Number(process.env.PG_POOL_MAX || 15),
+      max,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 5_000,
       ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: true } : false,
@@ -19,7 +20,7 @@ export function buildPgPool(): Pool {
     user: process.env.SQL_USER || 'incident_commander',
     password: process.env.SQL_PASSWORD || '',
     database: process.env.SQL_DB_NAME || 'incident_commander',
-    max: Number(process.env.PG_POOL_MAX || 15),
+    max,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
     ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: true } : false,

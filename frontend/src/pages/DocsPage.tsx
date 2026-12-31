@@ -21,7 +21,8 @@ const API_ROUTES: Array<[string, string, string]> = [
   ['POST', '/api/incidents/:id/investigate', 'Start background log_triage, git_forensics, and runbook agents (202)'],
   ['POST', '/api/incidents/:id/reopen', 'Explicitly reopen a RESOLVED, CLOSED, or FAILED incident for re-investigation'],
   ['GET', '/api/incidents/:id/evidence', 'Retrieve immutable evidence provenance records and IDs'],
-  ['POST', '/api/incidents/:id/analyze', 'Idempotent contradiction detection, confidence scoring, and RCA'],
+  ['POST', '/api/incidents/:id/analyze', 'Idempotent evidence-linked hypotheses, ruled-out assessments, UTC deployment timeline, deterministic confidence, and remediation proposals'],
+  ['GET', '/api/incidents/:id/remediation', 'List remediation proposals with reversibility, snapshot requirements, strategy reasoning, verification, idempotency, and approval status'],
   ['GET', '/api/rcas', 'List all root-cause analyses for the active organization (no N+1 calls)'],
   ['POST', '/api/remediations/:id/approve', 'Record signed human approval decision & issue single-use token (no auto-execution)'],
   ['POST', '/api/remediations/:id/reject', 'Record signed rejection decision with optional audit reason'],
@@ -238,6 +239,7 @@ export default function DocsPage() {
               {[
                 'Multi-tenant organization isolation enforced across every API route, WebSocket stream, and Firestore rule.',
                 'Structured remediation command allowlist blocking shell chaining, piping, substitution, redirection, and unsafe flags.',
+                'Proposal idempotency keys, UNKNOWN reversibility classification, explicit snapshot availability, and contextual rollback/roll-forward/investigate reasoning.',
                 'Provider-native webhook HMAC-SHA256 verification (PagerDuty v3, Sentry, generic X-IC-Signature + X-IC-Timestamp) with replay protection.',
                 'All remediation approvals require human identity verification and issue actor-bound single-use signed tokens; zero production commands are auto-executed.',
               ].map((item) => (

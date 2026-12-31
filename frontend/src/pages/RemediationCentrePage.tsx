@@ -200,6 +200,32 @@ export default function RemediationCentrePage() {
                 />
                 <CardBody className="space-y-4">
                   <p className="text-sm text-[var(--text-secondary)] leading-relaxed">{p.description}</p>
+                  <div className="grid gap-3 rounded-lg border border-[var(--border-muted)] bg-[var(--bg-secondary)] p-3 text-xs sm:grid-cols-2">
+                    <div><span className="text-[var(--text-muted)]">Reversibility</span><div className="font-medium text-[var(--text-primary)]">{p.reversibility ?? 'UNKNOWN'} · human approval required</div></div>
+                    <div><span className="text-[var(--text-muted)]">Required approval</span><div className="font-medium text-[var(--text-primary)]">{p.required_approval_level ?? 'ENGINEER'}</div></div>
+                    <div className="sm:col-span-2"><span className="text-[var(--text-muted)]">Preferred strategy</span><div className="font-medium text-[var(--text-primary)]">{p.strategy_assessment?.preferred ?? 'Not assessed'} · {p.strategy_assessment?.rationale ?? 'No strategy assessment is available.'}</div></div>
+                    {p.strategy_assessment && <>
+                      <div className="sm:col-span-2 text-[var(--text-secondary)]">Severity {p.strategy_assessment.incident_severity}: {p.strategy_assessment.severity_consideration}<br />Suspected cause: {p.strategy_assessment.suspected_cause}<br />Deployment history: {p.strategy_assessment.deployment_history_available ? 'available in attached evidence' : 'unavailable'} · Known-good previous state: {p.strategy_assessment.known_good_previous_state_available ? 'marked verified in attached evidence' : 'unavailable'}<br />Compatibility: {p.strategy_assessment.compatibility_risk}<br />Database migration impact: {p.strategy_assessment.database_migration_impact}</div>
+                      <div><span className="text-[var(--text-muted)]">Rollback impact</span><p className="mt-1 text-[var(--text-secondary)]">{p.strategy_assessment.rollback_impact}</p></div>
+                      <div><span className="text-[var(--text-muted)]">Roll-forward impact</span><p className="mt-1 text-[var(--text-secondary)]">{p.strategy_assessment.roll_forward_impact}</p></div>
+                      <div><span className="text-[var(--text-muted)]">Rollback considerations</span><ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">{p.strategy_assessment.rollback_considerations.map((item, index) => <li key={index}>{item}</li>)}</ul></div>
+                      <div><span className="text-[var(--text-muted)]">Roll-forward considerations</span><ul className="mt-1 list-disc pl-4 text-[var(--text-secondary)]">{p.strategy_assessment.roll_forward_considerations.map((item, index) => <li key={index}>{item}</li>)}</ul></div>
+                    </>}
+                  </div>
+                  {p.snapshot_requirements && p.snapshot_requirements.length > 0 && (
+                    <div className="text-xs text-[var(--text-secondary)]">
+                      <div className="mb-1 font-medium text-[var(--text-primary)]">Pre-change snapshots</div>
+                      <ul className="list-disc space-y-1 pl-4">
+                        {p.snapshot_requirements.map((snapshot, index) => <li key={`${snapshot.type}-${index}`}>{snapshot.type}: {snapshot.status}{snapshot.reference ? ` (${snapshot.reference})` : snapshot.status === 'UNAVAILABLE' ? ' — no verified snapshot reference is available' : ''}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                  {p.preconditions && p.preconditions.length > 0 && (
+                    <div className="text-xs text-[var(--text-secondary)]">
+                      <div className="mb-1 font-medium text-[var(--text-primary)]">Preconditions</div>
+                      <ul className="list-disc space-y-1 pl-4">{p.preconditions.map((condition, index) => <li key={index}>{condition}</li>)}</ul>
+                    </div>
+                  )}
                   {p.commands.length > 0 && (
                     <CodePanel label="Command sequence" meta="allowlist checked">
                       <pre
@@ -211,6 +237,17 @@ export default function RemediationCentrePage() {
                         {p.commands.join('\n')}
                       </pre>
                     </CodePanel>
+                  )}
+                  {p.verification && (
+                    <div className="space-y-2 text-xs">
+                      {p.verification.commands.length > 0 && (
+                        <CodePanel label="Verification command(s)" meta="review and run manually">
+                          <pre className="p-3.5 text-xs font-mono text-[var(--text-primary)] leading-relaxed overflow-x-auto">{p.verification.commands.join('\n')}</pre>
+                        </CodePanel>
+                      )}
+                      <div className="text-[var(--text-secondary)]"><span className="font-medium text-[var(--text-primary)]">Expected result:</span> {p.verification.expected_result}</div>
+                      {p.verification.unavailable_context.length > 0 && <div className="text-[var(--text-muted)]">Context unavailable: {p.verification.unavailable_context.join(' ')}</div>}
+                    </div>
                   )}
                   {p.approval?.decision_reason && (
                     <div className="text-xs text-[var(--text-muted)]">

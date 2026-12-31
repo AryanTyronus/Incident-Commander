@@ -4,6 +4,7 @@ import path from 'node:path';
 import { hashContent, isValidGitCommitHash } from './security.ts';
 import { getRepository } from './repository.ts';
 import { getCoordinator } from './db/redis.ts';
+import { buildInvestigationTimeline } from './investigationSchema.ts';
 import {
   ACTIVE_STAGES,
   AgentRunStatus,
@@ -841,6 +842,10 @@ async function executeInvestigationBody(
     state.status = InvestigationStage.COMPLETED;
     state.current_stage = InvestigationStage.COMPLETED;
     state.completed_at = new Date().toISOString();
+    state.timeline = buildInvestigationTimeline(
+      await repo.listEvidence(incidentId, orgId),
+      state.started_at,
+    );
     await persistState(orgId, incidentId, state);
     await repo.updateInvestigationJob(job.id, {
       status: 'COMPLETED',

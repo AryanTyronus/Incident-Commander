@@ -13,7 +13,33 @@ export interface RemediationProposal {
   expected_effect: string;
   risks: string[];
   prerequisites: string[];
+  preconditions?: string[];
   commands: string[];
+  idempotency_key?: string;
+  reversibility?: 'REVERSIBLE' | 'IRREVERSIBLE' | 'UNKNOWN';
+  snapshot_requirements?: Array<{
+    type: string;
+    required: boolean;
+    status: 'AVAILABLE' | 'UNAVAILABLE' | 'NOT_REQUIRED';
+    reference: string | null;
+  }>;
+  strategy_assessment?: {
+    preferred: 'ROLLBACK' | 'ROLL_FORWARD' | 'INVESTIGATE';
+    rationale: string;
+    incident_severity: string;
+    severity_consideration: string;
+    suspected_cause: string;
+    deployment_history_available: boolean;
+    known_good_previous_state_available: boolean;
+    compatibility_risk: string;
+    database_migration_impact: string;
+    rollback_impact: string;
+    roll_forward_impact: string;
+    rollback_considerations: string[];
+    roll_forward_considerations: string[];
+  };
+  verification?: { commands: string[]; expected_result: string; unavailable_context: string[] };
+  required_approval_level?: 'ENGINEER' | 'ADMIN' | 'OWNER';
   patch_summary: string;
   evidence_ids?: string[];
   status: string;

@@ -127,7 +127,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'get_investigation',
-    description: 'Fetch current investigation stage, agent runs, and findings for an incident. Role: VIEWER+.',
+    description: 'Fetch current investigation stage, agent runs, evidence-linked findings, and deployment-to-error timeline for an incident. Role: VIEWER+.',
     inputSchema: {
       type: 'object',
       required: ['incident_id'],
@@ -145,7 +145,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'analyze_rca',
-    description: 'Run deterministic contradiction detection, confidence scoring, RCA synthesis, and remediation safety planning. Role: ENGINEER+.',
+    description: 'Run deterministic contradiction detection, evidence-linked hypothesis scoring, ruled-out hypothesis reporting, deployment timeline synthesis, and remediation safety planning. Role: ENGINEER+.',
     inputSchema: {
       type: 'object',
       required: ['incident_id'],
@@ -154,7 +154,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'get_remediation',
-    description: 'List remediation proposals and approval statuses for an incident. Role: VIEWER+.',
+    description: 'List idempotent remediation proposals, reversibility, snapshot requirements, strategy reasoning, verification guidance, and approval statuses for an incident. Role: VIEWER+.',
     inputSchema: {
       type: 'object',
       required: ['incident_id'],

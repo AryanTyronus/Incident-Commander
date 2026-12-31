@@ -27,6 +27,10 @@ export function RCAView({ rca }: { rca: RCA }) {
           {rca.primary_hypothesis.explanation}
         </div>
       </div>
+      {rca.narrative_summary && <div style={{ marginBottom: '12px', color: 'var(--text-secondary)', fontSize: '12px' }}>
+        <strong>Narrative summary</strong> · supplemental context; it does not change hypothesis confidence or evidence links.
+        <div style={{ marginTop: '4px' }}>{rca.narrative_summary}</div>
+      </div>}
       {rca.observed_facts.length > 0 && (
         <div style={{ marginBottom: '12px' }}>
           <h4 style={{ color: '#22c55e', margin: '0 0 8px', fontSize: '13px' }}>Observed Facts</h4>
